@@ -624,7 +624,7 @@ function buildWorld(SEED) {
 const BLUR = num('blur', 0.045);
 const FAST_DPR = num('fast', Math.min(DPR, 1));   // render resolution while the camera is moving
 let world = null, controls = null, currentSeed = null, busy = false;
-let dprNow = DPR, moving = false, rafId = 0, still = 0, renders = 0, coast = 0;
+let dprNow = DPR, moving = false, rafId = 0, still = 0, renders = 0, coastUntil = 0;
 const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
 const hint = document.getElementById('hint');
 const resetBtn = document.getElementById('resetview');
@@ -686,13 +686,20 @@ function stepCamera() {
     changed = camera.position.distanceToSquared(world.lastCam) > 1e-8;
   }
   if (!world.isFree(camera.position)) {
-    // orbited or zoomed into rock: slide the camera in toward the pivot until it's clear
+    // orbited or zoomed into rock: slide the camera in toward the pivot until it's clear, but
+    // never closer than minDistance (the controls would push it straight back out, every frame).
+    // With no room left, stay at the last good spot and drop the leftover orbit/zoom momentum.
     const from = controls.target, to = tmpA.copy(camera.position);
     let lo = 0, hi = 1;
     for (let k = 0; k < 10; k++) { const m = (lo + hi) / 2; tmpB.lerpVectors(from, to, m); if (world.isFree(tmpB)) lo = m; else hi = m; }
-    camera.position.lerpVectors(from, to, lo);
+    if (from.distanceTo(to) * lo >= controls.minDistance) camera.position.lerpVectors(from, to, lo);
+    else {
+      camera.position.copy(world.lastCam);
+      if (controls._sphericalDelta) controls._sphericalDelta.set(0, 0, 0);   // OrbitControls r170 internals
+      if (controls._scale !== undefined) controls._scale = 1;
+    }
     camera.lookAt(controls.target);
-    changed = true;
+    changed = camera.position.distanceToSquared(world.lastCam) > 1e-8;
   }
   world.lastTarget.copy(controls.target);
   world.lastCam.copy(camera.position);
@@ -708,10 +715,10 @@ function tick() {
   rafId = 0;
   if (!world || !controls || busy) return;
   if (stepCamera()) { still = 0; renderWorld(); } else still++;
-  coast = moving ? 0 : coast + 1;
-  // keep going while a gesture is active or the camera is still easing to a stop; the frame cap
+
+  // keep going while a gesture is active or the camera is still easing to a stop; the 4 s cap
   // is a backstop so nothing can ever leave the page redrawing after the gesture has ended
-  if (moving || (still < 4 && coast < 300)) { rafId = requestAnimationFrame(tick); return; }
+  if (moving || (still < 4 && performance.now() < coastUntil)) { rafId = requestAnimationFrame(tick); return; }
   if (dprNow !== DPR) { setDpr(DPR); renderWorld(); }   // settled: one full-resolution frame
 }
 const kick = () => { if (!rafId) rafId = requestAnimationFrame(tick); };
@@ -727,7 +734,7 @@ function attachControls() {
   controls.rotateSpeed = 0.7;
   controls.zoomSpeed = 0.9;
   controls.panSpeed = 1;
-  controls.minDistance = 1.5;   // low, so it never fights the wall check that pulls the camera in
+  controls.minDistance = 3;
   controls.maxDistance = 70;
   controls.maxPolarAngle = Math.PI * 0.53;
   applyMode();
@@ -741,7 +748,7 @@ function attachControls() {
     hint?.classList.add('gone'); if (resetBtn) resetBtn.hidden = false;
     setDpr(FAST_DPR); kick();
   });
-  controls.addEventListener('end', () => { moving = false; kick(); });
+  controls.addEventListener('end', () => { moving = false; coastUntil = performance.now() + 4000; kick(); });
   controls.addEventListener('change', kick);
 }
 
@@ -751,7 +758,7 @@ function resetView() {
   world.roll = world.roll0; world.touched = false;
   world.camera.rotateZ(world.roll);
   if (resetBtn) resetBtn.hidden = true;
-  setDpr(DPR); renderWorld(); kick();
+  setDpr(DPR); renderWorld(); coastUntil = performance.now() + 4000; kick();
 }
 
 // Orbit / Pan switch: decides what a plain one-finger (or left-mouse) drag does.
