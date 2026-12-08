@@ -624,7 +624,7 @@ function buildWorld(SEED) {
 const BLUR = num('blur', 0.045);
 const FAST_DPR = num('fast', Math.min(DPR, 1));   // render resolution while the camera is moving
 let world = null, controls = null, currentSeed = null, busy = false;
-let dprNow = DPR, moving = false, rafId = 0, still = 0, renders = 0;
+let dprNow = DPR, moving = false, rafId = 0, still = 0, renders = 0, coast = 0;
 const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
 const hint = document.getElementById('hint');
 const resetBtn = document.getElementById('resetview');
@@ -708,7 +708,10 @@ function tick() {
   rafId = 0;
   if (!world || !controls || busy) return;
   if (stepCamera()) { still = 0; renderWorld(); } else still++;
-  if (moving || still < 4) { rafId = requestAnimationFrame(tick); return; }
+  coast = moving ? 0 : coast + 1;
+  // keep going while a gesture is active or the camera is still easing to a stop; the frame cap
+  // is a backstop so nothing can ever leave the page redrawing after the gesture has ended
+  if (moving || (still < 4 && coast < 300)) { rafId = requestAnimationFrame(tick); return; }
   if (dprNow !== DPR) { setDpr(DPR); renderWorld(); }   // settled: one full-resolution frame
 }
 const kick = () => { if (!rafId) rafId = requestAnimationFrame(tick); };
@@ -724,7 +727,7 @@ function attachControls() {
   controls.rotateSpeed = 0.7;
   controls.zoomSpeed = 0.9;
   controls.panSpeed = 1;
-  controls.minDistance = 5;
+  controls.minDistance = 1.5;   // low, so it never fights the wall check that pulls the camera in
   controls.maxDistance = 70;
   controls.maxPolarAngle = Math.PI * 0.53;
   applyMode();
