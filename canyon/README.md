@@ -37,6 +37,11 @@ resolution never changes mid-drag, and the camera's easing follows real time, so
 an even pace when frames are slow. Shadows are drawn once per canyon, since nothing in the
 scene moves. Add `?stats` to the URL to see how long moving frames take on your device.
 
+When the camera stops, the picture refines over about half a second: 32 more frames are
+drawn and averaged, each shifted by a fraction of a pixel (smooth edges) and lit from a
+slightly different point on the sun's disc (soft shadow edges). Touching the screen drops
+straight back to single frames.
+
 ## How the frame is made
 
 1. **Racing line** — a smooth curve built from a few seeded sine waves.
@@ -48,10 +53,16 @@ scene moves. Add `?stats` to the URL to see how long moving frames take on your 
    The noise behind the colours and surface grit is computed once at start-up into a small
    tiling 3D texture (64³), so each pixel does a few texture lookups instead of working the
    noise out from scratch every frame.
-4. **Scatter** — boulders (noisy spheres sliced by random planes) and pebbles, placed
+   Fine grit fades out where a pixel covers more rock than the grit's own size.
+4. **Baked light** — computed once per canyon, in each 2 m cross-section: how much sky each
+   point sees past the walls and ledges (deep floors and low walls get less ambient light),
+   creases between neighbouring cross-sections, contact shadow under boulders, and sunlight
+   bounced off the sunlit rock (the orange glow in a canyon's shadows; one bounce, scaled up
+   to stand in for the rest). Stored per vertex, so it costs nothing per frame.
+5. **Scatter** — boulders (noisy spheres sliced by random planes) and pebbles, placed
    from the seed and drawn as instanced meshes.
-5. **Set pieces** — a natural arch and race gates at fixed distances ahead of the ship.
-6. **Sky and light** — a simulated sky, fog, and a sun placed to light the outer wall of
+6. **Set pieces** — a natural arch and race gates at fixed distances ahead of the ship.
+7. **Sky and light** — a simulated sky, fog, and a sun placed to light the outer wall of
    the bend. The ship's reflections use the same generated sky.
 7. **Post-processing** — bloom on the bright parts and a radial speed blur.
 
@@ -74,6 +85,10 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `fogd` | fog density | 0.0011 |
 | `dpr` | render resolution multiplier | device, capped at 2 |
 | `stats` | show frame times while the camera moves | off |
+| `accum` | frames averaged when the camera stops (0 = off) | 32 |
+| `penumbra` | sun radius for soft shadows, degrees (0 = hard) | 0.5 |
+| `bake` | `0` turns baked light off | on |
+| `ao`, `bounce` | strength of sky shadowing / bounce light | 0.55, 3.5 |
 | `noise` | `live` works the rock noise out per pixel every frame (the old, slower way), to compare with `stats` | cached |
 
 ## Screenshots

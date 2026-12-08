@@ -8,7 +8,8 @@
 // Tuning: optional query params — elev, az, exp, fov, bloom, thresh, blur, bump, turb, ray,
 //         hemi, sun, fogd, fog, ship, arch, lat, hover, bank, camback, camh, camlat,
 //         camroll, lookahead, looky, dpr, stats (shows frame times while the camera moves),
-//         noise=live (old per-pixel noise, for comparing speed).
+//         noise=live (old per-pixel noise, for comparing speed), accum (frames averaged when
+//         still, 0 = off), penumbra (sun radius in degrees, for soft shadows), bake=0, ao, bounce.
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
@@ -17,6 +18,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
@@ -154,15 +156,34 @@ vec3 rockColor(vec3 p, vec3 n){
   return toLin(c);
 }
 `;
+// baked light: ?bake=0 turns it off; ?ao and ?bounce scale the sky shadowing and bounce light.
+// Bounce is single-bounce maths scaled up (3.5x) to stand in for the many bounces between walls.
+const BAKE = num('bake', 1) > 0, AO_K = num('ao', 0.55), BOUNCE_K = num('bounce', 3.5);
 function makeRockMaterial() {
   const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.93, metalness: 0 });
-  if (LIVE_NOISE) m.defines = { LIVE_NOISE: '' };
+  m.defines = {};
+  if (LIVE_NOISE) m.defines.LIVE_NOISE = '';
+  if (BAKE) m.defines.USE_BAKE = '';
+  m.userData.bounce = { value: new THREE.Color(0, 0, 0) };
   m.onBeforeCompile = (sh) => {
     sh.uniforms.uBump = { value: num('bump', 1.1) };
     sh.uniforms.uNoise = { value: NOISE_TEX };
+    sh.uniforms.uBounce = m.userData.bounce;
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWNorm;')
+      .replace('#include <common>', `#include <common>
+        varying vec3 vWPos;
+        varying vec3 vWNorm;
+        #ifdef USE_BAKE
+          attribute vec2 aBake;   // x: sky visibility, y: bounce light (per vertex, or per boulder)
+          varying vec2 vBake;
+        #endif`)
       .replace('#include <project_vertex>', `#include <project_vertex>
+        #ifdef USE_BAKE
+          vBake = aBake;
+          #ifdef USE_INSTANCING
+            vBake.x *= mix(0.5, 1.0, smoothstep(-0.55, 0.6, position.y));   // a boulder's own underside
+          #endif
+        #endif
         vec4 wp_ = vec4(transformed, 1.0);
         #ifdef USE_INSTANCING
           wp_ = instanceMatrix * wp_;
@@ -170,11 +191,24 @@ function makeRockMaterial() {
         vWPos = (modelMatrix * wp_).xyz;
         vWNorm = inverseTransformDirection(transformedNormal, viewMatrix);`);
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\n' + ROCK_GLSL)
+      .replace('#include <common>', '#include <common>\n' + ROCK_GLSL + `
+        #ifdef USE_BAKE
+          varying vec2 vBake;
+          uniform vec3 uBounce;
+        #endif`)
+      .replace('#include <aomap_fragment>', `
+        #ifdef USE_BAKE
+          reflectedLight.indirectDiffuse *= vBake.x;
+          reflectedLight.indirectDiffuse += uBounce * vBake.y * BRDF_Lambert(material.diffuseColor);
+        #endif
+        #include <aomap_fragment>`)
       .replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb = rockColor(vWPos, normalize(vWNorm));')
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
         {
-          float fade = 1.0 - smoothstep(60.0, 450.0, length(vViewPosition));
+          // fade the surface detail out by distance, and where a pixel covers more rock than the
+          // detail's own scale (there it can only turn into blocky 2x2-pixel speckle)
+          float px = length(fwidth(vWPos));
+          float fade = (1.0 - smoothstep(60.0, 450.0, length(vViewPosition))) * (1.0 - smoothstep(0.12, 0.45, px));
           if (fade > 0.0) {
             vec3 Pw = vWPos;
             float fl = smoothstep(0.82, 0.96, normalize(vWNorm).y);
@@ -450,7 +484,9 @@ function buildWorld(SEED) {
     return g;
   }
   const dummy = new THREE.Object3D();
+  const scatter = [];   // [instanced mesh, [[s, lateral, y, size], ...]] for the light bake
   for (let vI = 0; vI < 3; vI++) {
+    const place = [];
     const PER = 160;
     const im = new THREE.InstancedMesh(rockGeo(vI * 41.7), rockMat, PER);
     im.castShadow = im.receiveShadow = true;
@@ -470,13 +506,16 @@ function buildWorld(SEED) {
       dummy.scale.set(size * (0.8 + rand() * 0.5), size * (0.6 + rand() * 0.4), size * (0.8 + rand() * 0.5));
       dummy.updateMatrix();
       im.setMatrixAt(n++, dummy.matrix);
+      place.push([s, side * xAbs, dummy.position.y, size]);
     }
     im.count = n;
     scene.add(im);
+    scatter.push([im, place, true]);
   }
   {
     const im = new THREE.InstancedMesh(rockGeo(311.3), rockMat, 1400);
     im.receiveShadow = true;
+    const place = [];
     for (let n = 0; n < 1400; n++) {
       const s = sShip - 25 + Math.pow(rand(), 1.3) * 520;
       const side = rand() < 0.5 ? -1 : 1;
@@ -489,11 +528,14 @@ function buildWorld(SEED) {
       dummy.rotation.set(rand() * 3, rand() * 6.28, rand() * 3);
       dummy.scale.set(size, size * (0.5 + rand() * 0.4), size * (0.8 + rand() * 0.4));
       dummy.updateMatrix(); im.setMatrixAt(n, dummy.matrix);
+      place.push([s, side * xAbs, dummy.position.y, size]);
     }
     scene.add(im);
+    scatter.push([im, place, false]);
   }
 
   // ---------------------------------------------- natural arch set piece
+  let archInfo = null;
   {
     const sArch = sShip + num('arch', 175);
     const { P, T, R } = frameAt(sArch);
@@ -533,7 +575,162 @@ function buildWorld(SEED) {
     const arch = new THREE.Mesh(ag, rockMat);
     arch.castShadow = arch.receiveShadow = true;
     scene.add(arch);
+    archInfo = { geo: ag, P, R, i: Math.round(sArch / STEP) };
   }
+
+  // ---------------------------------------------- baked light (computed once per canyon)
+  // The canyon is a run of cross-sections, so light is worked out in each one, in 2D:
+  //  - sky: how much of the sky each point sees past the walls and ledges (deep, narrow
+  //    floors and low walls see little, so their ambient light is dimmed), times a
+  //    crevice term from the neighbouring cross-sections and contact shadow under boulders;
+  //  - bounce: sunlight reflected off the sunlit parts of the cross-section (the orange glow
+  //    that fills a canyon's shadows).
+  // The results go in a per-vertex attribute (per instance for boulders), read by the shader.
+  const bakeT0 = performance.now();
+  if (BAKE) {
+    const PI = Math.PI, H = PI / 2;
+    const vf = (a1, a2, phi) => {   // 2D view factor of the directions a1..a2 for a surface facing phi
+      let r = 0;
+      for (const q of [phi - 2 * PI, phi, phi + 2 * PI]) {
+        const lo = Math.max(a1, q - H), hi = Math.min(a2, q + H);
+        if (hi > lo) r += (Math.sin(hi - q) - Math.sin(lo - q)) / 2;
+      }
+      return r;
+    };
+    const RMIN = 3;            // ignore occluders closer than this: small wiggles are the crevice term's job
+    const nrm = canyonGeo.attributes.normal.array;
+    const bake = new Float32Array(S * V * 2);
+    const LX = new Float32Array(S * V);                 // lateral offset of every vertex (for contact shadows)
+    const X = new Float32Array(V), Y = new Float32Array(V), NX = new Float32Array(V), NY = new Float32Array(V);
+    const SR = new Float32Array(V), SL = new Float32Array(V), EM = new Float32Array(V), DL = new Float32Array(V);
+    const emit = new Int32Array(V);
+    // sky and bounce for a point (x, y) with 2D normal (nx, ny) in the current cross-section
+    const occl = { r: 0, l: 0 };
+    function horizon(x, y, skip) {
+      let sr = -1e9, sl = -1e9;
+      for (let j = 0; j < V; j += 2) {
+        if (j === skip) continue;
+        const dx = X[j] - x, dy = Y[j] - y;
+        if (dx * dx + dy * dy < RMIN * RMIN) continue;
+        if (dx > 0.05) { const k = dy / dx; if (k > sr) sr = k; }
+        else if (dx < -0.05) { const k = dy / -dx; if (k > sl) sl = k; }
+        else if (dy > 0) { sr = sl = 1e9; }
+      }
+      occl.r = sr; occl.l = sl;
+    }
+    const skyOf = (nx, ny, sr, sl) => {
+      const phi = Math.atan2(ny, nx);
+      const a1 = Math.max(0, Math.atan(sr)), a2 = Math.min(PI, PI - Math.max(0, Math.atan(sl)));
+      const open = vf(0, PI, phi), seen = a2 > a1 ? vf(a1, a2, phi) : 0;
+      return 1 - AO_K * Math.max(0, open - seen);
+    };
+    function bounceAt(x, y, nx, ny, ne) {
+      let g = 0;
+      for (let e = 0; e < ne; e++) {
+        const j = emit[e];
+        const dx = X[j] - x, dy = Y[j] - y, r2 = dx * dx + dy * dy;
+        if (r2 < 2.25) continue;
+        const r = Math.sqrt(r2);
+        const ci = (nx * dx + ny * dy) / r, cj = -(NX[j] * dx + NY[j] * dy) / r;
+        if (ci <= 0 || cj <= 0) continue;
+        g += EM[j] * ci * cj / (2 * r) * DL[j];
+      }
+      return g;
+    }
+    function loadRing(i) {
+      const { P, R } = frames[i];
+      for (let j = 0; j < V; j++) {
+        const o = (i * V + j) * 3;
+        const px = pos[o] - P.x, pz = pos[o + 2] - P.z;
+        X[j] = px * R.x + pz * R.z; Y[j] = pos[o + 1] - P.y;
+        const nx = nrm[o] * R.x + nrm[o + 2] * R.z, ny = nrm[o + 1], l = Math.hypot(nx, ny) || 1;
+        NX[j] = nx / l; NY[j] = ny / l;
+      }
+      // sunlit emitters: sun direction within this cross-section, horizon test, N·L
+      const sx = sunDir.x * R.x + sunDir.z * R.z, sy = sunDir.y;
+      let ne = 0;
+      for (let j = 0; j < V; j += 2) {
+        horizon(X[j], Y[j], j); SR[j] = occl.r; SL[j] = occl.l;
+        const o = (i * V + j) * 3;
+        const ndl = nrm[o] * sunDir.x + nrm[o + 1] * sunDir.y + nrm[o + 2] * sunDir.z;
+        const lit = Math.abs(sx) < 1e-3 || (sx > 0 ? occl.r * sx < sy : occl.l * -sx < sy);
+        EM[j] = lit && ndl > 0 ? ndl : 0;
+        if (EM[j] > 0) {
+          const a = Math.max(0, j - 1), b = Math.min(V - 1, j + 1);
+          DL[j] = Math.hypot(X[b] - X[a], Y[b] - Y[a]);
+          emit[ne++] = j;
+        }
+      }
+      return ne;
+    }
+    for (let i = 0; i < S; i++) {
+      const ne = loadRing(i);
+      for (let j = 0; j < V; j++) {
+        const v = i * V + j;
+        LX[v] = X[j];
+        if (j % 2) { horizon(X[j], Y[j], j); SR[j] = occl.r; SL[j] = occl.l; }
+        let ao = skyOf(NX[j], NY[j], SR[j], SL[j]);
+        // crevices along the canyon: neighbours (2, 4, 8 m away) bulging in front of this point
+        let cav = 0;
+        const o = v * 3;
+        for (const d of [1, 2, 4]) {
+          if (i - d < 0 || i + d >= S) continue;
+          const a = (v - d * V) * 3, b = (v + d * V) * 3;
+          const mx = (pos[a] + pos[b]) / 2 - pos[o], my = (pos[a + 1] + pos[b + 1]) / 2 - pos[o + 1], mz = (pos[a + 2] + pos[b + 2]) / 2 - pos[o + 2];
+          cav += Math.max(0, mx * nrm[o] + my * nrm[o + 1] + mz * nrm[o + 2]) / (d * STEP);
+        }
+        ao *= 1 - Math.min(0.45, cav * 0.9);
+        bake[v * 2] = ao;
+        bake[v * 2 + 1] = bounceAt(X[j], Y[j], NX[j], NY[j], ne);
+      }
+    }
+    // boulders: per-instance values from the cross-section they sit in, plus contact shadow
+    // on the ground around the bigger ones
+    const ringAt = (s) => Math.min(S - 1, Math.max(0, Math.round(s / STEP)));
+    let ringLoaded = -1, ne = 0;
+    for (const [im, place, contact] of scatter) {
+      const ib = new Float32Array(place.length * 2);
+      const order = place.map((_, k) => k).sort((a, b) => place[a][0] - place[b][0]);   // one ring load per station
+      order.forEach((k) => {
+        const [s, lat, y, size] = place[k];
+        const i = ringAt(s);
+        if (i !== ringLoaded) { ne = loadRing(i); ringLoaded = i; }
+        const h = y - frames[i].P.y + size * 0.5;
+        horizon(lat, h, -1);
+        ib[k * 2] = skyOf(0, 1, occl.r, occl.l);
+        ib[k * 2 + 1] = bounceAt(lat, h, 0, 1, ne) * 0.6 + bounceAt(lat, h, Math.sign(-lat) || 1, 0, ne) * 0.4;
+        if (!contact) return;
+        const reach = 2.2 * size;
+        for (let ii = ringAt(s - reach); ii <= ringAt(s + reach); ii++) {
+          const ds = ii * STEP - s;
+          for (let j = 0; j < V; j++) {
+            const v = ii * V + j, dl = LX[v] - lat, d = Math.sqrt(ds * ds + dl * dl);
+            if (d < reach) bake[v * 2] *= 1 - 0.55 * (1 - smooth(0.55 * size, reach, d));
+          }
+        }
+      });
+      im.geometry.setAttribute('aBake', new THREE.InstancedBufferAttribute(ib, 2));
+    }
+    // the arch: each vertex against the cross-section it spans
+    {
+      const { geo, P, R, i } = archInfo;
+      ne = loadRing(i);
+      const ap = geo.attributes.position.array, an = geo.attributes.normal.array, n = ap.length / 3;
+      const ab = new Float32Array(n * 2);
+      for (let k = 0; k < n; k++) {
+        const o = k * 3, x = (ap[o] - P.x) * R.x + (ap[o + 2] - P.z) * R.z, y = ap[o + 1] - P.y;
+        let nx = an[o] * R.x + an[o + 2] * R.z, ny = an[o + 1]; const l = Math.hypot(nx, ny) || 1; nx /= l; ny /= l;
+        horizon(x, y, -1);
+        ab[k * 2] = skyOf(nx, ny, occl.r, occl.l);
+        ab[k * 2 + 1] = bounceAt(x, y, nx, ny, ne);
+      }
+      geo.setAttribute('aBake', new THREE.BufferAttribute(ab, 2));
+    }
+    canyonGeo.setAttribute('aBake', new THREE.BufferAttribute(bake, 2));
+    // bounce light = sun colour x average rock reflectance x the geometric factor above
+    rockMat.userData.bounce.value.copy(sun.color).multiplyScalar(sun.intensity * BOUNCE_K).multiply(new THREE.Color(0.5, 0.24, 0.11));
+  }
+  const bakeMs = Math.round(performance.now() - bakeT0);
 
   // ---------------------------------------------- race gates
   const gateMat = new THREE.MeshStandardMaterial({ color: 0x0a1418, emissive: new THREE.Color(0x46e6ff), emissiveIntensity: 7, roughness: 0.4 });
@@ -704,7 +901,8 @@ function buildWorld(SEED) {
   composer.addPass(blur);
   composer.addPass(new OutputPass());
 
-  return { seed: SEED, scene, camera, composer, bloom, blur, vanish, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V } };
+  const sunU = new THREE.Vector3().crossVectors(sunDir, UP).normalize(), sunV = new THREE.Vector3().crossVectors(sunU, sunDir);
+  return { seed: SEED, scene, camera, composer, bloom, blur, vanish, sun, sunBase: sun.position.clone(), sunU, sunV, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V, bakeMs } };
 }
 
 // ================================================================ layout, render, camera controls, regenerate
@@ -720,20 +918,94 @@ const resetBtn = document.getElementById('resetview');
 // passes, and hard to see in a moving picture); the frame it settles on gets them back.
 // The resolution stays the same throughout: changing it mid-drag means rebuilding every
 // screen-sized buffer, which is itself a visible hitch on phones.
+function aimBlur() {
+  // the speed blur radiates from the track's vanishing point and fades out when looking away from it
+  const { camera, blur, vanish } = world;
+  const facing = camera.getWorldDirection(tmpB).dot(tmpA.copy(vanish).sub(camera.position).normalize());
+  const vp = tmpA.copy(vanish).project(camera);
+  blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
+  blur.uniforms.strength.value = BLUR * smooth(0.6, 0.95, facing);
+}
+
 function renderWorld(lite = false) {
-  const { camera, composer, bloom, blur, vanish } = world;
+  const { camera, composer, bloom, blur } = world;
+  accRestore();
   camera.updateMatrixWorld();
   bloom.enabled = blur.enabled = !lite;
-  if (!lite) {
-    // the speed blur radiates from the track's vanishing point and fades out when looking away from it
-    const facing = camera.getWorldDirection(tmpB).dot(tmpA.copy(vanish).sub(camera.position).normalize());
-    const vp = tmpA.copy(vanish).project(camera);
-    blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
-    blur.uniforms.strength.value = BLUR * smooth(0.6, 0.95, facing);
-  }
+  if (!lite) aimBlur();
   composer.render();
   liteShown = lite;
   renders++;
+  acc.k = ACC_N > 0 ? 0 : -1;               // this view can now be refined
+  window.__settled = ACC_N === 0 && !lite;
+}
+
+// ---------------------------------------------------------------- refine the picture when still
+// Once the camera stops, ACC_N more frames are drawn and averaged, one per screen refresh. Each is
+// shifted by a fraction of a pixel (smooth edges) and lit from a slightly different point on the
+// sun's disc (soft shadow edges), so the picture sharpens and softens over about half a second.
+// Moving the camera drops back to single frames straight away.
+const ACC_N = Math.max(0, Math.round(num('accum', 32)));
+const PENUMBRA = THREE.MathUtils.degToRad(num('penumbra', 0.5));   // sun disc radius for soft shadows
+const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
+const quadVS = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+const acc = {
+  a: new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false }),
+  b: new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false }),
+  blend: new THREE.ShaderMaterial({
+    uniforms: { tNew: { value: null }, tAcc: { value: null }, w: { value: 1 } }, vertexShader: quadVS,
+    fragmentShader: 'uniform sampler2D tNew, tAcc; uniform float w; varying vec2 vUv; void main(){ gl_FragColor = mix(texture2D(tAcc, vUv), texture2D(tNew, vUv), w); }',
+    depthTest: false, depthWrite: false,
+  }),
+  show: new THREE.ShaderMaterial({
+    uniforms: { t: { value: null } }, vertexShader: quadVS,
+    fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main(){ gl_FragColor = texture2D(t, vUv); }',
+    depthTest: false, depthWrite: false,
+  }),
+  k: -1, jittered: false, sunMoved: false,
+};
+acc.quad = new FullScreenQuad(acc.blend);
+
+function accRestore() {   // undo the sub-pixel shift and the moved sun
+  if (!world) return;
+  if (acc.jittered) { world.camera.updateProjectionMatrix(); acc.jittered = false; }
+  if (acc.sunMoved) { world.sun.position.copy(world.sunBase); renderer.shadowMap.needsUpdate = true; acc.sunMoved = false; }
+  world.composer.renderToScreen = true;
+}
+
+function accFrame() {
+  const { camera, composer, bloom, blur, sun, sunBase, sunU, sunV } = world;
+  const k = acc.k, last = k === ACC_N - 1;
+  camera.updateMatrixWorld();
+  camera.updateProjectionMatrix();
+  if (k > 0) {   // frame 0 is the plain frame already on screen, so refining starts without a jump
+    const e = camera.projectionMatrix.elements;
+    e[8] += (2 * (halton(k, 2) - 0.5)) / acc.a.width;
+    e[9] += (2 * (halton(k, 3) - 0.5)) / acc.a.height;
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  }
+  acc.jittered = true;
+  // the last frame goes back to the sun's centre, so the shadow map is right for the next move
+  if (PENUMBRA > 0 && k > 0 && !last) {
+    const a = halton(k, 5) * Math.PI * 2, r = Math.sqrt(halton(k, 7)) * Math.tan(PENUMBRA) * sunBase.distanceTo(sun.target.position);
+    sun.position.copy(sunBase).addScaledVector(sunU, Math.cos(a) * r).addScaledVector(sunV, Math.sin(a) * r);
+    renderer.shadowMap.needsUpdate = true; acc.sunMoved = true;
+  } else if (acc.sunMoved) {
+    sun.position.copy(sunBase); renderer.shadowMap.needsUpdate = true; acc.sunMoved = false;
+  }
+  bloom.enabled = blur.enabled = true;
+  aimBlur();
+  composer.renderToScreen = false;
+  composer.render();
+  const dst = k % 2 ? acc.b : acc.a, prev = k % 2 ? acc.a : acc.b;
+  const u = acc.blend.uniforms;
+  u.tNew.value = composer.readBuffer.texture; u.tAcc.value = prev.texture; u.w.value = 1 / (k + 1);
+  acc.quad.material = acc.blend; renderer.setRenderTarget(dst); acc.quad.render(renderer);
+  acc.show.uniforms.t.value = dst.texture;
+  acc.quad.material = acc.show; renderer.setRenderTarget(null); acc.quad.render(renderer);
+  liteShown = false;
+  renders++;
+  if (++acc.k >= ACC_N) { acc.k = -1; accRestore(); window.__settled = true; }
 }
 
 // ?stats: a small readout of how long moving frames take, to compare devices
@@ -768,7 +1040,10 @@ function layout() {
   camera.updateProjectionMatrix();
   composer.setSize(W, H);
   world.blur.uniforms.aspect.value = W / H;
+  const db = renderer.getDrawingBufferSize(new THREE.Vector2());
+  acc.a.setSize(db.x, db.y); acc.b.setSize(db.x, db.y);
   renderWorld();
+  kick();   // start refining
 }
 
 // One control step: OrbitControls re-aims the camera at the pivot, then we keep it out of the
@@ -831,7 +1106,9 @@ function tick() {
   // have queued the next frame, and two queued ticks would draw every frame twice)
   if (moving || (still < 4 && performance.now() < coastUntil)) { kick(); return; }
   lastT = 0;
-  if (liteShown) renderWorld();   // settled: one frame with the glow and speed blur back
+  if (ACC_N > 0) {   // settled: refine, one frame per refresh
+    if (acc.k >= 0) { accFrame(); if (acc.k >= 0) kick(); }
+  } else if (liteShown) renderWorld();   // settled: one frame with the glow and speed blur back
 }
 const kick = () => { if (!rafId) rafId = requestAnimationFrame(tick); };
 
@@ -906,7 +1183,7 @@ const nextPaint = () => new Promise((r) => requestAnimationFrame(() => requestAn
 
 async function generate(seed) {
   if (busy) return;
-  busy = true; currentSeed = seed; window.__ready = false;
+  busy = true; currentSeed = seed; window.__ready = false; window.__settled = false;
   overlayMsg.textContent = 'Generating canyon · seed ' + fmtSeed(seed);
   overlay.classList.add('on');
   await nextPaint();   // let the overlay show before the heavy, synchronous build
@@ -971,7 +1248,7 @@ window.__canyonDebug = () => world && controls && {
   cam: world.camera.position.toArray().map((v) => +v.toFixed(2)),
   target: controls.target.toArray().map((v) => +v.toFixed(2)),
   inside: world.isFree(world.camera.position), targetInside: world.isFree(controls.target),
-  dpr: DPR, renders, lite: liteShown, looping: rafId !== 0, panMode,
+  dpr: DPR, renders, lite: liteShown, refining: acc.k, settled: window.__settled, looping: rafId !== 0, panMode,
 };
 
 generate(seedFromLocation());

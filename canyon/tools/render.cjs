@@ -23,7 +23,7 @@ server.listen(0, async () => {
     page.on('console', (m) => console.log('[page]', m.type(), m.text()));
     page.on('pageerror', (e) => console.log('[pageerror]', e.message));
     await page.goto(`http://localhost:${server.address().port}/index.html?dpr=${dprArg}&${query}`);
-    await page.waitForFunction(() => window.__ready === true, null, { timeout: 590000 });
+    await page.waitForFunction(() => window.__ready === true && window.__settled !== false, null, { timeout: 590000 });   // settled: refinement done
     console.log('info', JSON.stringify(await page.evaluate(() => window.__info)));
     await page.screenshot({ path: out });
   } finally {
