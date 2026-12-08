@@ -7,7 +7,8 @@
 //         The Orbit / Pan switch (or P) makes a plain one-finger or mouse drag pan instead.
 // Tuning: optional query params — elev, az, exp, fov, bloom, thresh, blur, bump, turb, ray,
 //         hemi, sun, fogd, fog, ship, arch, lat, hover, bank, camback, camh, camlat,
-//         camroll, lookahead, looky, dpr.
+//         camroll, lookahead, looky, dpr, stats (shows frame times while the camera moves),
+//         noise=live (old per-pixel noise, for comparing speed).
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
@@ -37,11 +38,65 @@ function mulberry32(a) {
   };
 }
 
-// ---------------------------------------------------------------- procedural rock shading (GLSL)
+// ---------------------------------------------------------------- cached noise (built once)
+// The rock's colour and surface detail come from layered noise. Working that out from scratch
+// for every pixel of every frame cost ~60 noise evaluations per pixel, far too much for a phone.
+// Instead, four independent tiling noise fields are computed once, here, into a small 3D
+// texture, and the shader reads them back with a texture lookup.
+// Each channel is 3 octaves of value noise (lattice spacing 4, 2, 1 texels; amplitudes 0.5,
+// 0.25, 0.125), so in noise units it tiles every 16 lattice cells.
+const NOISE_N = 64;
+function makeNoiseTexture() {
+  const N = NOISE_N, N3 = N * N * N, rnd = mulberry32(0x6A09E667);
+  const data = new Uint8Array(N3 * 4), acc = new Float32Array(N3);
+  const sm = (t) => t * t * (3 - 2 * t);
+  for (let ch = 0; ch < 4; ch++) {
+    acc.fill(0);
+    let amp = 0.5;
+    for (const cell of [4, 2, 1]) {
+      const M = N / cell, lat = new Float32Array(M * M * M);
+      for (let i = 0; i < lat.length; i++) lat[i] = rnd();
+      // per-axis lattice index pair and smoothed weight for every texel coordinate
+      const i0 = new Int32Array(N), i1 = new Int32Array(N), w = new Float32Array(N);
+      for (let x = 0; x < N; x++) { const f = x / cell, k = Math.floor(f); i0[x] = k % M; i1[x] = (k + 1) % M; w[x] = sm(f - k); }
+      let o = 0;
+      for (let z = 0; z < N; z++) {
+        const z0 = i0[z] * M * M, z1 = i1[z] * M * M, wz = w[z];
+        for (let y = 0; y < N; y++) {
+          const y0 = i0[y] * M, y1 = i1[y] * M, wy = w[y];
+          const a = z0 + y0, b = z0 + y1, c = z1 + y0, d = z1 + y1;
+          for (let x = 0; x < N; x++, o++) {
+            const x0 = i0[x], x1 = i1[x], wx = w[x];
+            const e = lat[a + x0] + (lat[a + x1] - lat[a + x0]) * wx, f = lat[b + x0] + (lat[b + x1] - lat[b + x0]) * wx;
+            const g = lat[c + x0] + (lat[c + x1] - lat[c + x0]) * wx, h = lat[d + x0] + (lat[d + x1] - lat[d + x0]) * wx;
+            const p = e + (f - e) * wy, q = g + (h - g) * wy;
+            acc[o] += amp * (p + (q - p) * wz);
+          }
+        }
+      }
+      amp *= 0.5;
+    }
+    for (let i = 0; i < N3; i++) data[i * 4 + ch] = Math.round(acc[i] * 255);
+  }
+  const t = new THREE.Data3DTexture(data, N, N, N);
+  t.format = THREE.RGBAFormat; t.type = THREE.UnsignedByteType;
+  t.wrapS = t.wrapT = t.wrapR = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true; t.unpackAlignment = 1; t.needsUpdate = true;
+  return t;
+}
+// ?noise=live switches back to working the noise out per pixel (the old, slower way), so the
+// two can be compared on a device with ?stats.
+const LIVE_NOISE = Q.get('noise') === 'live';
+const NOISE_TEX = LIVE_NOISE ? null : makeNoiseTexture();
+
+// ---------------------------------------------------------------- rock shading (GLSL)
 const ROCK_GLSL = /* glsl */`
 varying vec3 vWPos;
 varying vec3 vWNorm;
 uniform float uBump;
+uniform highp sampler3D uNoise;
+#ifdef LIVE_NOISE
 float hash13(vec3 p){ p = fract(p*0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
 float vnoise(vec3 x){
   vec3 i = floor(x); vec3 f = fract(x); vec3 u = f*f*(3.0-2.0*f);
@@ -50,9 +105,36 @@ float vnoise(vec3 x){
   return mix(mix(mix(a,b,u.x),mix(c,d,u.x),u.y), mix(mix(e,g,u.x),mix(h,k,u.x),u.y), u.z);
 }
 float fbm(vec3 p){ float s=0.0, a=0.5; for(int i=0;i<5;i++){ s+=a*vnoise(p); p=p*2.02+vec3(1.7,9.2,3.1); a*=0.5; } return s; }
+#define NZ_R(q) fbm(q)
+#define NZ_B(q) fbm(q)
+#define NZ_A(q) fbm(q)
+#define NZ_V(q) vnoise(q)
+#define NZS_R(q) fbm(q)
+#define NZS_B(q) fbm(q)
+#define GRIT_FINE(q) 0.0
+#else
+// nz(q): the four cached noise fields at q (q in noise lattice units, as for value noise).
+vec4 nz(vec3 q){ return texture(uNoise, q * (1.0/16.0)); }
+// nzs: same, but with smoothed in-texel interpolation so its slope (used for the bump)
+// has no visible texel grid. Mip level comes from the unwarped coordinate.
+vec4 nzs(vec3 q){
+  vec3 u = q * (${NOISE_N}.0/16.0) + 0.5, i = floor(u), f = fract(u);
+  vec3 g = q * (1.0/16.0);
+  return textureGrad(uNoise, (i + f*f*(3.0-2.0*f) - 0.5) * (1.0/${NOISE_N}.0), dFdx(g), dFdy(g));
+}
+// A cached field has 3 octaves; +0.047 adds back the average of the two finest octaves the
+// 5-octave noise has, so thresholds on these values behave the same. NZ_V is one octave's range.
+#define NZ_R(q) (nz(q).r + 0.047)
+#define NZ_B(q) (nz(q).b + 0.047)
+#define NZ_A(q) (nz(q).a + 0.047)
+#define NZ_V(q) (nz(q).g * (1.0/0.875))
+#define NZS_R(q) (nzs(q).r + 0.047)
+#define NZS_B(q) (nzs(q).b + 0.047)
+#define GRIT_FINE(q) (0.11*nzs(q).g)   // finer grit at an unrelated scale, so the tile doesn't show
+#endif
 vec3 toLin(vec3 c){ return pow(c, vec3(2.2)); }
 vec3 rockColor(vec3 p, vec3 n){
-  float warp = (fbm(p*0.01)-0.5)*8.0 + (vnoise(p*0.07)-0.5)*2.0;
+  float warp = (NZ_R(p*0.01) - 0.5)*8.0 + (NZ_V(p*0.07) - 0.5)*2.0;
   float h = p.y + warp;
   vec3 c = vec3(0.46,0.34,0.34);                                   // purple-grey shale
   c = mix(c, vec3(0.64,0.31,0.19), smoothstep(14.5,17.0,h));      // rust
@@ -62,20 +144,22 @@ vec3 rockColor(vec3 p, vec3 n){
   c = mix(c, vec3(0.72,0.64,0.54), smoothstep(110.5,113.0,h));    // buff cap rock
   float bed = 0.5+0.5*sin(h*2.3), bed2 = 0.5+0.5*sin(h*0.61+2.0);
   c *= 0.84 + 0.10*bed + 0.10*bed2;
-  c *= 0.80 + 0.40*fbm(p*vec3(0.04,0.12,0.04));
+  c *= 0.80 + 0.40*NZ_B(p*vec3(0.04,0.12,0.04));
   float steep = 1.0 - smoothstep(0.35, 0.75, abs(n.y));
-  float streak = fbm(vec3(p.x*0.09, p.y*0.006, p.z*0.09));
+  float streak = NZ_A(vec3(p.x*0.09, p.y*0.006, p.z*0.09));
   c *= mix(1.0, 0.55, smoothstep(0.50, 0.70, streak) * steep);  // desert varnish
   float flat_ = smoothstep(0.70, 0.9, n.y);
-  vec3 sand = vec3(0.86,0.63,0.44) * (0.86 + 0.28*vnoise(p*0.6));
-  c = mix(c, sand, flat_ * (0.55 + 0.45*smoothstep(0.4,0.6,fbm(p*0.05))));
+  vec3 sand = vec3(0.86,0.63,0.44) * (0.86 + 0.28*NZ_V(p*0.6));
+  c = mix(c, sand, flat_ * (0.55 + 0.45*smoothstep(0.4,0.6,NZ_R(p*0.05))));
   return toLin(c);
 }
 `;
 function makeRockMaterial() {
   const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.93, metalness: 0 });
+  if (LIVE_NOISE) m.defines = { LIVE_NOISE: '' };
   m.onBeforeCompile = (sh) => {
     sh.uniforms.uBump = { value: num('bump', 1.1) };
+    sh.uniforms.uNoise = { value: NOISE_TEX };
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWNorm;')
       .replace('#include <project_vertex>', `#include <project_vertex>
@@ -94,8 +178,10 @@ function makeRockMaterial() {
           if (fade > 0.0) {
             vec3 Pw = vWPos;
             float fl = smoothstep(0.82, 0.96, normalize(vWNorm).y);
-            float hb = fbm(Pw*0.35)*0.7*(1.0-0.7*fl) + fbm(Pw*vec3(0.1,0.8,0.1))*1.1*(1.0-fl)
-                     + fl * 0.16 * sin(dot(Pw.xz, vec2(0.83,0.55))*2.4 + fbm(Pw*0.07)*7.0);
+            // grit, vertical fluting on the walls, and wind ripples on flat sand
+            float grit = NZS_R(Pw*0.35) + GRIT_FINE(Pw*1.47 + 5.3);
+            float hb = grit*0.7*(1.0-0.7*fl) + NZS_B(Pw*vec3(0.1,0.8,0.1))*1.1*(1.0-fl)
+                     + fl * 0.16 * sin(dot(Pw.xz, vec2(0.83,0.55))*2.4 + NZ_A(Pw*0.07)*7.0);
             vec3 sp = -vViewPosition;
             vec3 dpdx = dFdx(sp), dpdy = dFdy(sp);
             float dhx = dFdx(hb), dhy = dFdy(hb);
@@ -123,7 +209,7 @@ const overlay = document.getElementById('loading');
 const overlayMsg = document.getElementById('loadmsg');
 let renderer;
 try {
-  renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('gl'), antialias: true, preserveDrawingBuffer: true });
+  renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('gl'), antialias: true });
 } catch (e) {
   overlayMsg.textContent = 'This browser could not start WebGL, so the canyon cannot be drawn here.';
   throw e;
@@ -601,7 +687,8 @@ function buildWorld(SEED) {
   // ---------------------------------------------- post-processing
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), num('bloom', 0.5), 0.55, num('thresh', 2.4)));
+  const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), num('bloom', 0.5), 0.55, num('thresh', 2.4));
+  composer.addPass(bloom);
   const blur = new ShaderPass({   // radial speed blur, centred on the vanishing point of the track ahead
     uniforms: { tDiffuse: { value: null }, center: { value: new THREE.Vector2(0.5, 0.5) }, strength: { value: num('blur', 0.045) }, aspect: { value: 1 } },
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
@@ -617,36 +704,50 @@ function buildWorld(SEED) {
   composer.addPass(blur);
   composer.addPass(new OutputPass());
 
-  return { seed: SEED, scene, camera, composer, blur, vanish, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V } };
+  return { seed: SEED, scene, camera, composer, bloom, blur, vanish, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V } };
 }
 
 // ================================================================ layout, render, camera controls, regenerate
 const BLUR = num('blur', 0.045);
-const FAST_DPR = num('fast', Math.min(DPR, 1));   // render resolution while the camera is moving
+const DAMP = 0.12;                  // OrbitControls easing per 1/60 s
 let world = null, controls = null, currentSeed = null, busy = false;
-let dprNow = DPR, moving = false, rafId = 0, still = 0, renders = 0, coastUntil = 0;
+let moving = false, rafId = 0, still = 0, renders = 0, coastUntil = 0, lastT = 0, liteShown = false;
 const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
 const hint = document.getElementById('hint');
 const resetBtn = document.getElementById('resetview');
 
-function setDpr(d) {
-  if (d === dprNow || !world) return;
-  dprNow = d;
-  renderer.setPixelRatio(d);
-  renderer.setSize(innerWidth, innerHeight);
-  world.composer.setPixelRatio(d);
+// While the camera moves, frames skip the glow and speed blur (two of the costlier full-screen
+// passes, and hard to see in a moving picture); the frame it settles on gets them back.
+// The resolution stays the same throughout: changing it mid-drag means rebuilding every
+// screen-sized buffer, which is itself a visible hitch on phones.
+function renderWorld(lite = false) {
+  const { camera, composer, bloom, blur, vanish } = world;
+  camera.updateMatrixWorld();
+  bloom.enabled = blur.enabled = !lite;
+  if (!lite) {
+    // the speed blur radiates from the track's vanishing point and fades out when looking away from it
+    const facing = camera.getWorldDirection(tmpB).dot(tmpA.copy(vanish).sub(camera.position).normalize());
+    const vp = tmpA.copy(vanish).project(camera);
+    blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
+    blur.uniforms.strength.value = BLUR * smooth(0.6, 0.95, facing);
+  }
+  composer.render();
+  liteShown = lite;
+  renders++;
 }
 
-function renderWorld() {
-  const { camera, composer, blur, vanish } = world;
-  camera.updateMatrixWorld();
-  // the speed blur radiates from the track's vanishing point and fades out when looking away from it
-  const facing = camera.getWorldDirection(tmpB).dot(tmpA.copy(vanish).sub(camera.position).normalize());
-  const vp = tmpA.copy(vanish).project(camera);
-  blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
-  blur.uniforms.strength.value = BLUR * smooth(0.6, 0.95, facing);
-  composer.render();
-  renders++;
+// ?stats: a small readout of how long moving frames take, to compare devices
+const stats = Q.has('stats') ? Object.assign(document.body.appendChild(document.createElement('div')), { id: 'stats' }) : null;
+const frameMs = [];
+let statsShownAt = 0;
+function noteFrame(dt, now) {
+  if (!stats) return;
+  frameMs.push(dt); if (frameMs.length > 60) frameMs.shift();
+  if (now - statsShownAt < 400) return;
+  statsShownAt = now;
+  const sorted = [...frameMs].sort((x, y) => x - y), med = sorted[sorted.length >> 1];
+  const W = renderer.domElement.width, H = renderer.domElement.height;
+  stats.textContent = `${med.toFixed(0)} ms/frame (${(1000 / med).toFixed(0)} fps) · worst ${sorted[sorted.length - 1].toFixed(0)} ms · ${W}×${H} px · noise ${LIVE_NOISE ? 'live' : 'cached'}`;
 }
 
 function layout() {
@@ -672,7 +773,7 @@ function layout() {
 
 // One control step: OrbitControls re-aims the camera at the pivot, then we keep it out of the
 // rock and re-apply the opening shot's tilt (which eases away once you take control).
-function stepCamera() {
+function stepCamera(k = 1) {
   const { camera } = world;
   let changed = controls.update();
   if (!world.isFree(controls.target)) {
@@ -704,7 +805,7 @@ function stepCamera() {
   world.lastTarget.copy(controls.target);
   world.lastCam.copy(camera.position);
   if (world.touched && world.roll !== 0) {
-    world.roll = Math.abs(world.roll) < 1e-4 ? 0 : world.roll * 0.85;
+    world.roll = Math.abs(world.roll) < 1e-4 ? 0 : world.roll * Math.pow(0.85, k);
     changed = true;
   }
   camera.rotateZ(world.roll);
@@ -713,13 +814,24 @@ function stepCamera() {
 
 function tick() {
   rafId = 0;
-  if (!world || !controls || busy) return;
-  if (stepCamera()) { still = 0; renderWorld(); } else still++;
+  const now = performance.now();
+  if (!world || !controls || busy) { lastT = 0; return; }
+  // ease by elapsed time, not per frame, so the motion keeps an even pace when frames take
+  // longer (per-frame easing slows down and speeds up with the frame rate: that reads as judder)
+  const rawMs = lastT ? now - lastT : 0;
+  const dtMs = rawMs ? Math.min(100, Math.max(1, rawMs)) : 1000 / 60;
+  lastT = now;
+  const k = dtMs / (1000 / 60);
+  controls.dampingFactor = 1 - Math.pow(1 - DAMP, k);
+  if (stepCamera(k)) { still = 0; renderWorld(true); if (rawMs) noteFrame(rawMs, now); } else still++;
 
   // keep going while a gesture is active or the camera is still easing to a stop; the 4 s cap
   // is a backstop so nothing can ever leave the page redrawing after the gesture has ended
-  if (moving || (still < 4 && performance.now() < coastUntil)) { rafId = requestAnimationFrame(tick); return; }
-  if (dprNow !== DPR) { setDpr(DPR); renderWorld(); }   // settled: one full-resolution frame
+  // (kick() rather than a fresh requestAnimationFrame: the controls' 'change' event may already
+  // have queued the next frame, and two queued ticks would draw every frame twice)
+  if (moving || (still < 4 && performance.now() < coastUntil)) { kick(); return; }
+  lastT = 0;
+  if (liteShown) renderWorld();   // settled: one frame with the glow and speed blur back
 }
 const kick = () => { if (!rafId) rafId = requestAnimationFrame(tick); };
 
@@ -730,7 +842,7 @@ function attachControls() {
   controls.cursor.copy(pivot);          // panning stays within maxTargetRadius of the opening pivot
   controls.maxTargetRadius = 45;
   controls.enableDamping = true;
-  controls.dampingFactor = 0.12;
+  controls.dampingFactor = DAMP;
   controls.rotateSpeed = 0.7;
   controls.zoomSpeed = 0.9;
   controls.panSpeed = 1;
@@ -746,7 +858,7 @@ function attachControls() {
   controls.addEventListener('start', () => {
     moving = true; world.touched = true;
     hint?.classList.add('gone'); if (resetBtn) resetBtn.hidden = false;
-    setDpr(FAST_DPR); kick();
+    kick();
   });
   controls.addEventListener('end', () => { moving = false; coastUntil = performance.now() + 4000; kick(); });
   controls.addEventListener('change', kick);
@@ -758,7 +870,7 @@ function resetView() {
   world.roll = world.roll0; world.touched = false;
   world.camera.rotateZ(world.roll);
   if (resetBtn) resetBtn.hidden = true;
-  setDpr(DPR); renderWorld(); coastUntil = performance.now() + 4000; kick();
+  renderWorld(); coastUntil = performance.now() + 4000; kick();
 }
 
 // Orbit / Pan switch: decides what a plain one-finger (or left-mouse) drag does.
@@ -804,7 +916,6 @@ async function generate(seed) {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     moving = false;
     if (world) { disposeWorld(world); world = null; }
-    if (dprNow !== DPR) { dprNow = DPR; renderer.setPixelRatio(DPR); }
     world = buildWorld(seed);
     attachControls();
     if (resetBtn) resetBtn.hidden = true;
@@ -860,7 +971,7 @@ window.__canyonDebug = () => world && controls && {
   cam: world.camera.position.toArray().map((v) => +v.toFixed(2)),
   target: controls.target.toArray().map((v) => +v.toFixed(2)),
   inside: world.isFree(world.camera.position), targetInside: world.isFree(controls.target),
-  dpr: dprNow, renders, looping: rafId !== 0, panMode,
+  dpr: DPR, renders, lite: liteShown, looping: rafId !== 0, panMode,
 };
 
 generate(seedFromLocation());

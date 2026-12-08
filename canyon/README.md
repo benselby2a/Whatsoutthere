@@ -31,9 +31,11 @@ build step). On GitHub Pages it lives at `/canyon/` next to the main app.
 
 The camera can't pass through the canyon walls or floor: orbiting or zooming into rock
 slides the camera in toward the ship, and panning stops at the rock surface. Panning stays
-within about 45 m of the ship. Frames are drawn only while the camera moves, at reduced resolution
-during the drag, then one full-resolution frame once it settles (`?fast=1` changes the
-moving resolution). Shadows are drawn once per canyon, since nothing in the scene moves.
+within about 45 m of the ship. Frames are drawn only while the camera moves. Moving frames
+skip the glow and speed blur, and the frame the camera settles on gets them back. The
+resolution never changes mid-drag, and the camera's easing follows real time, so motion keeps
+an even pace when frames are slow. Shadows are drawn once per canyon, since nothing in the
+scene moves. Add `?stats` to the URL to see how long moving frames take on your device.
 
 ## How the frame is made
 
@@ -43,6 +45,9 @@ moving resolution). Shadows are drawn once per canyon, since nothing in the scen
    one mesh, then roughened with noise (bulges, vertical fluting, layer grooves).
 3. **Rock shading** — one shader: colour bands by height, so rock layers line up across
    both walls and ledges sit at layer changes; dark streaks on steep faces; sand on flats.
+   The noise behind the colours and surface grit is computed once at start-up into a small
+   tiling 3D texture (64³), so each pixel does a few texture lookups instead of working the
+   noise out from scratch every frame.
 4. **Scatter** — boulders (noisy spheres sliced by random planes) and pebbles, placed
    from the seed and drawn as instanced meshes.
 5. **Set pieces** — a natural arch and race gates at fixed distances ahead of the ship.
@@ -68,7 +73,8 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `turb`, `ray` | sky haze / blueness | 3.2, 2.4 |
 | `fogd` | fog density | 0.0011 |
 | `dpr` | render resolution multiplier | device, capped at 2 |
-| `fast` | render resolution while the camera moves | `dpr`, capped at 1 |
+| `stats` | show frame times while the camera moves | off |
+| `noise` | `live` works the rock noise out per pixel every frame (the old, slower way), to compare with `stats` | cached |
 
 ## Screenshots
 

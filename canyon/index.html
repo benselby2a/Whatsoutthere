@@ -122,6 +122,11 @@
     .long { display: none; }
     #hint { top: 100px; bottom: auto; font-size: 12.5px; border-radius: 14px; }
   }
+  /* ?stats frame-time readout */
+  #stats { position: fixed; left: 50%; top: 8px; transform: translateX(-50%); z-index: 20; pointer-events: none;
+    font: 500 12px/1.4 'JetBrains Mono', ui-monospace, monospace; color: #fff; background: rgba(0,0,0,.6);
+    padding: 4px 8px; border-radius: 6px; white-space: nowrap; }
+  #stats:empty { display: none; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -165,6 +170,6 @@
 
 <div id="loading" class="on"><div id="loadmsg">Generating canyon</div></div>
 
-<script type="module" src="./scene.js?v=3"></script>
+<script type="module" src="./scene.js?v=4"></script>
 </body>
 </html>
