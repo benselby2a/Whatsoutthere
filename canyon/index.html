@@ -57,8 +57,6 @@
     box-shadow: 0 0 18px rgba(95,232,255,.25); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
   #actions button:hover { background: rgba(20,40,48,.7); }
   #actions button:focus-visible { outline: 2px solid #5fe8ff; outline-offset: 3px; }
-  #fx[aria-pressed="true"] { background: #5fe8ff; color: #06222a; border-color: #5fe8ff; }
-  #fx[aria-pressed="true"]:hover { background: #8ff0ff; }
   #resetview { border-color: rgba(255,255,255,.4) !important; box-shadow: none !important; }
   #mode { display: flex; padding: 3px; border-radius: 999px; background: rgba(10,16,20,.55);
     border: 1px solid rgba(95,232,255,.65); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
@@ -167,13 +165,12 @@
     <button type="button" data-mode="orbit" aria-pressed="true">Orbit</button>
     <button type="button" data-mode="pan" aria-pressed="false">Pan</button>
   </div>
-  <button id="fx" type="button" aria-pressed="false" title="Keep the glow and speed blur on while the camera moves (F)" aria-label="Effects while moving">Effects</button>
   <button id="resetview" type="button" hidden>Reset<span class="long"> view</span></button>
   <button id="newseed" type="button">New canyon<kbd>N</kbd></button>
 </div>
 
 <div id="loading" class="on"><div id="loadmsg">Generating canyon</div></div>
 
-<script type="module" src="./scene.js?v=6"></script>
+<script type="module" src="./scene.js?v=7"></script>
 </body>
 </html>

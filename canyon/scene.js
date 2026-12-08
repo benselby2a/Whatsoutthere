@@ -9,7 +9,7 @@
 //         hemi, sun, fogd, fog, ship, arch, lat, hover, bank, camback, camh, camlat,
 //         camroll, lookahead, looky, dpr, stats (shows frame times while the camera moves),
 //         noise=live (old per-pixel noise, for comparing speed), accum (frames averaged when
-//         still, 0 = off), fx=1 (glow and speed blur on while moving), penumbra (sun radius in degrees, for soft shadows), bake=0, ao, bounce.
+//         still, 0 = off), penumbra (sun radius in degrees, for soft shadows), bake=0, ao, bounce.
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
@@ -909,35 +909,22 @@ function buildWorld(SEED) {
 const BLUR = num('blur', 0.045);
 const DAMP = 0.12;                  // OrbitControls easing per 1/60 s
 let world = null, controls = null, currentSeed = null, busy = false;
-let moving = false, rafId = 0, still = 0, renders = 0, coastUntil = 0, lastT = 0, liteShown = false;
+let moving = false, rafId = 0, still = 0, renders = 0, coastUntil = 0, lastT = 0;
 const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
 const hint = document.getElementById('hint');
 const resetBtn = document.getElementById('resetview');
 
-// While the camera moves, frames skip the glow and speed blur (two of the costlier full-screen
-// passes, and hard to see in a moving picture); the frame it settles on gets them back.
 // The resolution stays the same throughout: changing it mid-drag means rebuilding every
-// screen-sized buffer, which is itself a visible hitch on phones.
-function aimBlur() {
-  // the speed blur radiates from the track's vanishing point and fades out when looking away from it
-  const { camera, blur, vanish } = world;
-  const facing = camera.getWorldDirection(tmpB).dot(tmpA.copy(vanish).sub(camera.position).normalize());
-  const vp = tmpA.copy(vanish).project(camera);
-  blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
-  blur.uniforms.strength.value = BLUR * smooth(0.6, 0.95, facing);
-}
-
-function renderWorld(lite = false) {
-  const { camera, composer, bloom, blur } = world;
+// screen-sized buffer, which is a visible hitch on phones.
+function renderWorld() {
+  const { camera, composer } = world;
   accRestore();
   camera.updateMatrixWorld();
-  bloom.enabled = blur.enabled = !lite;
-  if (!lite) aimBlur();
+  aimBlur();
   composer.render();
-  liteShown = lite;
   renders++;
   acc.k = ACC_N > 0 ? 0 : -1;               // this view can now be refined
-  window.__settled = ACC_N === 0 && !lite;
+  window.__settled = ACC_N === 0;
 }
 
 // ---------------------------------------------------------------- refine the picture when still
@@ -974,7 +961,7 @@ function accRestore() {   // undo the sub-pixel shift and the moved sun
 }
 
 function accFrame() {
-  const { camera, composer, bloom, blur, sun, sunBase, sunU, sunV } = world;
+  const { camera, composer, sun, sunBase, sunU, sunV } = world;
   const k = acc.k, last = k === ACC_N - 1;
   camera.updateMatrixWorld();
   camera.updateProjectionMatrix();
@@ -993,7 +980,6 @@ function accFrame() {
   } else if (acc.sunMoved) {
     sun.position.copy(sunBase); renderer.shadowMap.needsUpdate = true; acc.sunMoved = false;
   }
-  bloom.enabled = blur.enabled = true;
   aimBlur();
   composer.renderToScreen = false;
   composer.render();
@@ -1003,7 +989,6 @@ function accFrame() {
   acc.quad.material = acc.blend; renderer.setRenderTarget(dst); acc.quad.render(renderer);
   acc.show.uniforms.t.value = dst.texture;
   acc.quad.material = acc.show; renderer.setRenderTarget(null); acc.quad.render(renderer);
-  liteShown = false;
   renders++;
   if (++acc.k >= ACC_N) { acc.k = -1; accRestore(); window.__settled = true; }
 }
@@ -1098,7 +1083,7 @@ function tick() {
   lastT = now;
   const k = dtMs / (1000 / 60);
   controls.dampingFactor = 1 - Math.pow(1 - DAMP, k);
-  if (stepCamera(k)) { still = 0; renderWorld(!fxMoving); if (rawMs) noteFrame(rawMs, now); } else still++;
+  if (stepCamera(k)) { still = 0; renderWorld(); if (rawMs) noteFrame(rawMs, now); } else still++;
 
   // keep going while a gesture is active or the camera is still easing to a stop; the 4 s cap
   // is a backstop so nothing can ever leave the page redrawing after the gesture has ended
@@ -1106,9 +1091,7 @@ function tick() {
   // have queued the next frame, and two queued ticks would draw every frame twice)
   if (moving || (still < 4 && performance.now() < coastUntil)) { kick(); return; }
   lastT = 0;
-  if (ACC_N > 0) {   // settled: refine, one frame per refresh
-    if (acc.k >= 0) { accFrame(); if (acc.k >= 0) kick(); }
-  } else if (liteShown) renderWorld();   // settled: one frame with the glow and speed blur back
+  if (acc.k >= 0) { accFrame(); if (acc.k >= 0) kick(); }   // settled: refine, one frame per refresh
 }
 const kick = () => { if (!rafId) rafId = requestAnimationFrame(tick); };
 
@@ -1155,18 +1138,6 @@ function resetView() {
 let panMode = false;
 const modeBtns = document.querySelectorAll('#mode button');
 
-// "Effects while moving": keep the glow and speed blur on during camera moves too (they are
-// normally left out of moving frames to keep them cheap). Remembered on this device; ?fx=1 forces it on.
-const fxBtn = document.getElementById('fx');
-let fxMoving = Q.get('fx') === '1';
-try { if (!Q.has('fx')) fxMoving = localStorage.getItem('canyon-fx') === '1'; } catch { /* storage is optional */ }
-function setFx(on) {
-  fxMoving = on;
-  fxBtn?.setAttribute('aria-pressed', String(on));
-  try { localStorage.setItem('canyon-fx', on ? '1' : '0'); } catch { /* storage is optional */ }
-}
-setFx(fxMoving);
-fxBtn?.addEventListener('click', () => setFx(!fxMoving));
 function applyMode() {
   if (!controls) return;
   controls.mouseButtons.LEFT = panMode ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
@@ -1249,7 +1220,6 @@ addEventListener('keydown', (e) => {
   if (e.key === 'n' || e.key === 'N') newCanyon();
   if (e.key === 'r' || e.key === 'R') resetView();
   if (e.key === 'p' || e.key === 'P') setMode(!panMode);
-  if (e.key === 'f' || e.key === 'F') setFx(!fxMoving);
 });
 // stop Safari turning a pinch on the canvas into a page zoom
 for (const ev of ['gesturestart', 'gesturechange']) document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
@@ -1262,7 +1232,7 @@ window.__canyonDebug = () => world && controls && {
   cam: world.camera.position.toArray().map((v) => +v.toFixed(2)),
   target: controls.target.toArray().map((v) => +v.toFixed(2)),
   inside: world.isFree(world.camera.position), targetInside: world.isFree(controls.target),
-  dpr: DPR, renders, lite: liteShown, fx: fxMoving, refining: acc.k, settled: window.__settled, looping: rafId !== 0, panMode,
+  dpr: DPR, renders, refining: acc.k, settled: window.__settled, looping: rafId !== 0, panMode,
 };
 
 generate(seedFromLocation());
