@@ -676,12 +676,16 @@ function stepCamera() {
   const { camera } = world;
   let changed = controls.update();
   if (!world.isFree(controls.target)) {
-    // panned into rock or under the floor: undo this step, so panning stops at the surface
-    controls.target.copy(world.lastTarget);
-    camera.position.copy(world.lastCam);
+    // panned into rock or under the floor: take back just this step's pan (keeping any orbit
+    // or zoom), and drop the leftover pan momentum so it doesn't keep pushing into the wall
+    tmpA.subVectors(controls.target, world.lastTarget);
+    controls.target.sub(tmpA);
+    camera.position.sub(tmpA);
     camera.lookAt(controls.target);
-    changed = false;
-  } else if (!world.isFree(camera.position)) {
+    if (controls._panOffset) controls._panOffset.set(0, 0, 0);   // OrbitControls r170 internal
+    changed = camera.position.distanceToSquared(world.lastCam) > 1e-8;
+  }
+  if (!world.isFree(camera.position)) {
     // orbited or zoomed into rock: slide the camera in toward the pivot until it's clear
     const from = controls.target, to = tmpA.copy(camera.position);
     let lo = 0, hi = 1;
