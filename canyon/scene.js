@@ -3,6 +3,7 @@
 // time from maths + noise: no texture or model files are used.
 //
 // Seed:   #seed-5eed142 in the URL (or ?seed=0x5EED142), or press "New canyon" / N.
+// Camera: drag to orbit, pinch / scroll to zoom, two-finger / right-drag to pan, R resets.
 // Tuning: optional query params — elev, az, exp, fov, bloom, thresh, blur, bump, turb, ray,
 //         hemi, sun, fogd, fog, ship, arch, lat, hover, bank, camback, camh, camlat,
 //         camroll, lookahead, looky, dpr.
@@ -15,6 +16,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 const Q = new URLSearchParams(location.search);
 const num = (k, d) => (Q.has(k) ? parseFloat(Q.get(k)) : d);
@@ -130,6 +132,7 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = num('exp', 0.62);
+renderer.shadowMap.autoUpdate = false;   // the world is static: draw shadows once per canyon, not every frame
 const pmrem = new THREE.PMREMGenerator(renderer);
 
 // ================================================================ build a whole world from a seed
@@ -548,8 +551,23 @@ function buildWorld(SEED) {
     const look = frameAt(sShip + num('lookahead', 70)).P.clone();
     look.y = num('looky', 9);
     camera.lookAt(look);
-    camera.rotateZ(turnSign * THREE.MathUtils.degToRad(num('camroll', 4)));
     camera.updateMatrixWorld();
+  }
+  // orbit pivot: on the view ray, as far away as the ship, so taking control causes no jump
+  const pivot = camera.position.clone().addScaledVector(camera.getWorldDirection(new THREE.Vector3()), camera.position.distanceTo(ship.position));
+  const roll0 = turnSign * THREE.MathUtils.degToRad(num('camroll', 4));
+
+  // ---------------------------------------------- keep an orbiting camera inside the canyon
+  const i0 = Math.max(0, Math.floor((sShip - 400) / STEP)), i1 = Math.min(S - 1, Math.ceil((sShip + 400) / STEP));
+  function isFree(p) {
+    let best = Infinity, bi = i0;
+    for (let i = i0; i <= i1; i++) { const P = frames[i].P; const d = (p.x - P.x) ** 2 + (p.z - P.z) ** 2; if (d < best) { best = d; bi = i; } }
+    const { P, R } = frames[bi];
+    const s = bi * STEP, lat = (p.x - P.x) * R.x + (p.z - P.z) * R.z, h = p.y - P.y;
+    if (h > RIM + 4) return true;
+    if (h < groundAt(s, lat) + 1.2) return false;
+    const prm = sideParams(s, lat < 0 ? -1 : 1);
+    return Math.abs(lat) < wallX(prm, Math.min(Math.max(h, TALUS_H), RIM)) - 9;   // margin for the noise bulges
   }
   const vanish = frameAt(sShip + 220).P.clone(); vanish.y = 25;
 
@@ -598,17 +616,43 @@ function buildWorld(SEED) {
   composer.addPass(blur);
   composer.addPass(new OutputPass());
 
-  return { seed: SEED, scene, camera, composer, blur, vanish, envRT, info: { sShip, turnSign, verts: S * V } };
+  return { seed: SEED, scene, camera, composer, blur, vanish, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V } };
 }
 
-// ================================================================ layout, render, regenerate
-let world = null, currentSeed = null, busy = false;
+// ================================================================ layout, render, camera controls, regenerate
+const BLUR = num('blur', 0.045);
+const FAST_DPR = num('fast', Math.min(DPR, 1));   // render resolution while the camera is moving
+let world = null, controls = null, currentSeed = null, busy = false;
+let dprNow = DPR, moving = false, rafId = 0, still = 0, renders = 0;
+const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
+const hint = document.getElementById('hint');
+const resetBtn = document.getElementById('resetview');
+
+function setDpr(d) {
+  if (d === dprNow || !world) return;
+  dprNow = d;
+  renderer.setPixelRatio(d);
+  renderer.setSize(innerWidth, innerHeight);
+  world.composer.setPixelRatio(d);
+}
+
+function renderWorld() {
+  const { camera, composer, blur, vanish } = world;
+  camera.updateMatrixWorld();
+  // the speed blur radiates from the track's vanishing point and fades out when looking away from it
+  const facing = camera.getWorldDirection(tmpB).dot(tmpA.copy(vanish).sub(camera.position).normalize());
+  const vp = tmpA.copy(vanish).project(camera);
+  blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
+  blur.uniforms.strength.value = BLUR * smooth(0.6, 0.95, facing);
+  composer.render();
+  renders++;
+}
 
 function layout() {
   if (!world) return;
   const W = innerWidth, H = innerHeight;
   renderer.setSize(W, H);
-  const { camera, composer, blur, vanish } = world;
+  const { camera, composer } = world;
   const portrait = W / H < 1;
   camera.fov = num('fov', portrait ? 84 : 62);     // portrait screens get a wider lens...
   if (portrait) {                                  // ...and the frame slides toward the ship's side
@@ -621,10 +665,73 @@ function layout() {
   }
   camera.updateProjectionMatrix();
   composer.setSize(W, H);
-  const vp = vanish.clone().project(camera);
-  blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
-  blur.uniforms.aspect.value = W / H;
-  composer.render();
+  world.blur.uniforms.aspect.value = W / H;
+  renderWorld();
+}
+
+// One control step: OrbitControls re-aims the camera at the pivot, then we keep it out of the
+// rock and re-apply the opening shot's tilt (which eases away once you take control).
+function stepCamera() {
+  const { camera } = world;
+  let changed = controls.update();
+  if (!world.isFree(camera.position) && world.isFree(controls.target)) {
+    const from = controls.target, to = tmpA.copy(camera.position);
+    let lo = 0, hi = 1;
+    for (let k = 0; k < 10; k++) { const m = (lo + hi) / 2; tmpB.lerpVectors(from, to, m); if (world.isFree(tmpB)) lo = m; else hi = m; }
+    camera.position.lerpVectors(from, to, lo);
+    camera.lookAt(controls.target);
+    changed = true;
+  }
+  if (world.touched && world.roll !== 0) {
+    world.roll = Math.abs(world.roll) < 1e-4 ? 0 : world.roll * 0.85;
+    changed = true;
+  }
+  camera.rotateZ(world.roll);
+  return changed;
+}
+
+function tick() {
+  rafId = 0;
+  if (!world || !controls || busy) return;
+  if (stepCamera()) { still = 0; renderWorld(); } else still++;
+  if (moving || still < 4) { rafId = requestAnimationFrame(tick); return; }
+  if (dprNow !== DPR) { setDpr(DPR); renderWorld(); }   // settled: one full-resolution frame
+}
+const kick = () => { if (!rafId) rafId = requestAnimationFrame(tick); };
+
+function attachControls() {
+  const { camera, pivot } = world;
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.copy(pivot);
+  controls.cursor.copy(pivot);          // panning stays within maxTargetRadius of the opening pivot
+  controls.maxTargetRadius = 45;
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.12;
+  controls.rotateSpeed = 0.7;
+  controls.zoomSpeed = 0.9;
+  controls.panSpeed = 0.8;
+  controls.minDistance = 5;
+  controls.maxDistance = 70;
+  controls.maxPolarAngle = Math.PI * 0.53;
+  controls.update();
+  controls.saveState();
+  camera.rotateZ(world.roll);
+  controls.addEventListener('start', () => {
+    moving = true; world.touched = true;
+    hint.classList.add('gone'); resetBtn.hidden = false;
+    setDpr(FAST_DPR); kick();
+  });
+  controls.addEventListener('end', () => { moving = false; kick(); });
+  controls.addEventListener('change', kick);
+}
+
+function resetView() {
+  if (!world || !controls || busy) return;
+  controls.reset();
+  world.roll = world.roll0; world.touched = false;
+  world.camera.rotateZ(world.roll);
+  resetBtn.hidden = true;
+  setDpr(DPR); renderWorld(); kick();
 }
 
 function disposeWorld(w) {
@@ -648,8 +755,15 @@ async function generate(seed) {
   await nextPaint();   // let the overlay show before the heavy, synchronous build
   const t0 = performance.now();
   try {
+    if (controls) { controls.dispose(); controls = null; }
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    moving = false;
     if (world) { disposeWorld(world); world = null; }
+    if (dprNow !== DPR) { dprNow = DPR; renderer.setPixelRatio(DPR); }
     world = buildWorld(seed);
+    attachControls();
+    resetBtn.hidden = true;
+    renderer.shadowMap.needsUpdate = true;
     layout();
     renderer.getContext().finish();
   } catch (e) {
@@ -679,10 +793,27 @@ function newCanyon() {
   try { location.hash = 'seed-' + s.toString(16); } catch { /* hash is optional */ }
 }
 
+hint.textContent = matchMedia('(pointer: coarse)').matches
+  ? 'Drag to look around · pinch to zoom · two fingers to pan'
+  : 'Drag to look around · scroll to zoom · right-drag to pan';
 document.getElementById('newseed').addEventListener('click', newCanyon);
-addEventListener('keydown', (e) => { if ((e.key === 'n' || e.key === 'N') && !e.metaKey && !e.ctrlKey && !e.altKey) newCanyon(); });
+resetBtn.addEventListener('click', resetView);
+addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === 'n' || e.key === 'N') newCanyon();
+  if (e.key === 'r' || e.key === 'R') resetView();
+});
+// stop Safari turning a pinch on the canvas into a page zoom
+for (const ev of ['gesturestart', 'gesturechange']) document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
 addEventListener('hashchange', () => { const s = seedFromLocation(); if (s !== currentSeed) generate(s); });
 let resizeTimer;
 addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (!busy) layout(); }, 150); });
+
+// read-only state for automated checks (tools/render.cjs and tests)
+window.__canyonDebug = () => world && controls && {
+  cam: world.camera.position.toArray().map((v) => +v.toFixed(2)),
+  target: controls.target.toArray().map((v) => +v.toFixed(2)),
+  inside: world.isFree(world.camera.position), dpr: dprNow, renders, looping: rafId !== 0,
+};
 
 generate(seedFromLocation());

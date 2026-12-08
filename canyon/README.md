@@ -7,8 +7,8 @@ model files.
 
 ![Example frame](preview.jpg)
 
-It's a still frame, not a playable game yet: the HUD numbers (time, gates, speed) are
-placeholders.
+It's a frozen moment you can look around in, not a playable game yet: the HUD numbers
+(time, gates, speed) are placeholders.
 
 ## Run it
 
@@ -18,6 +18,20 @@ build step). On GitHub Pages it lives at `/canyon/` next to the main app.
 - **New canyon** button (or the **N** key) generates a fresh canyon from a random seed.
 - The seed is kept in the URL as `#seed-5eed142`, so a canyon can be shared or revisited.
 - `?seed=0x5EED142` also works.
+
+### Camera (photo mode)
+
+| | Touch | Mouse |
+|---|---|---|
+| Orbit around the ship | drag with one finger | drag |
+| Zoom | pinch | scroll wheel |
+| Pan | drag with two fingers | right-drag |
+| Back to the opening shot | **Reset view** button | **Reset view** button or **R** |
+
+The camera can't pass through the canyon walls or floor, and panning stays within about
+45 m of the ship. Frames are drawn only while the camera moves, at reduced resolution
+during the drag, then one full-resolution frame once it settles (`?fast=1` changes the
+moving resolution). Shadows are drawn once per canyon, since nothing in the scene moves.
 
 ## How the frame is made
 
@@ -52,6 +66,7 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `turb`, `ray` | sky haze / blueness | 3.2, 2.4 |
 | `fogd` | fog density | 0.0011 |
 | `dpr` | render resolution multiplier | device, capped at 2 |
+| `fast` | render resolution while the camera moves | `dpr`, capped at 1 |
 
 ## Screenshots
 
