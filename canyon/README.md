@@ -27,6 +27,7 @@ build step). On GitHub Pages it lives at `/canyon/` next to the main app.
 | Zoom | pinch | scroll wheel |
 | Pan | drag with two fingers | right-drag or Shift-drag |
 | Make a plain drag pan instead of orbit | **Orbit / Pan** switch | **Orbit / Pan** switch or **P** |
+| Glow and speed blur while moving (off by default, for speed) | **Effects** button | **Effects** button or **F** |
 | Back to the opening shot | **Reset view** button | **Reset view** button or **R** |
 
 The camera can't pass through the canyon walls or floor: orbiting or zooming into rock
@@ -85,6 +86,7 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `fogd` | fog density | 0.0011 |
 | `dpr` | render resolution multiplier | device, capped at 2 |
 | `stats` | show frame times while the camera moves | off |
+| `fx` | `1`: glow and speed blur stay on while the camera moves | off (or the button's last setting) |
 | `accum` | frames averaged when the camera stops (0 = off) | 32 |
 | `penumbra` | sun radius for soft shadows, degrees (0 = hard) | 0.5 |
 | `bake` | `0` turns baked light off | on |

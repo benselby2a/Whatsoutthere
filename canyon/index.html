@@ -48,7 +48,8 @@
   #gen { bottom: 16px; left: 50%; transform: translateX(-50%); font-size: 11px; letter-spacing: .14em;
     opacity: .78; white-space: nowrap; }
   #gen b { color: #5fe8ff; font-weight: 600; }
-  #actions { position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%); display: flex; gap: 10px; }
+  #actions { position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%); display: flex; gap: 10px;
+    flex-wrap: wrap; justify-content: center; width: max-content; max-width: calc(100vw - 12px); }
   #actions button[hidden] { display: none; }
   #actions button { min-height: 44px; padding: 0 22px; border-radius: 999px; cursor: pointer; white-space: nowrap;
     font: 600 15px "Inter", system-ui, sans-serif; letter-spacing: .02em; color: #eafcff;
@@ -56,6 +57,8 @@
     box-shadow: 0 0 18px rgba(95,232,255,.25); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
   #actions button:hover { background: rgba(20,40,48,.7); }
   #actions button:focus-visible { outline: 2px solid #5fe8ff; outline-offset: 3px; }
+  #fx[aria-pressed="true"] { background: #5fe8ff; color: #06222a; border-color: #5fe8ff; }
+  #fx[aria-pressed="true"]:hover { background: #8ff0ff; }
   #resetview { border-color: rgba(255,255,255,.4) !important; box-shadow: none !important; }
   #mode { display: flex; padding: 3px; border-radius: 999px; background: rgba(10,16,20,.55);
     border: 1px solid rgba(95,232,255,.65); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
@@ -116,9 +119,9 @@
     #speed .u { font-size: 10px; }
     #boost i { width: 14px; height: 5px; }
     #mapwrap { left: 14px; bottom: 76px; width: 96px; height: 96px; }
-    #actions { bottom: 16px; gap: 8px; }
-    #actions button { font-size: 13.5px; padding: 0 13px; }
-    #mode button { padding: 0 12px; }
+    #actions { bottom: 16px; gap: 6px; }
+    #actions button { font-size: 13px; padding: 0 10px; }
+    #mode button { padding: 0 9px; }
     .long { display: none; }
     #hint { top: 100px; bottom: auto; font-size: 12.5px; border-radius: 14px; }
   }
@@ -164,12 +167,13 @@
     <button type="button" data-mode="orbit" aria-pressed="true">Orbit</button>
     <button type="button" data-mode="pan" aria-pressed="false">Pan</button>
   </div>
+  <button id="fx" type="button" aria-pressed="false" title="Keep the glow and speed blur on while the camera moves (F)" aria-label="Effects while moving">Effects</button>
   <button id="resetview" type="button" hidden>Reset<span class="long"> view</span></button>
   <button id="newseed" type="button">New canyon<kbd>N</kbd></button>
 </div>
 
 <div id="loading" class="on"><div id="loadmsg">Generating canyon</div></div>
 
-<script type="module" src="./scene.js?v=5"></script>
+<script type="module" src="./scene.js?v=6"></script>
 </body>
 </html>

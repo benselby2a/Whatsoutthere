@@ -61,6 +61,19 @@ server.listen(0, async () => {
     await page.keyboard.press('r'); ok = await settle(); b = await dbg();
     check('R resets the view', ok && dist(b.cam, start.cam) < 1e-3 && dist(b.target, start.target) < 1e-3);
 
+    // Effects toggle: moving frames skip glow/blur unless it is on
+    const midDrag = async () => {
+      await page.mouse.move(240, 135); await page.mouse.down(); await page.mouse.move(260, 135, { steps: 3 });
+      await page.waitForFunction(() => window.__canyonDebug().refining === 0, null, { timeout: 10000 }).catch(() => {});
+      const d = await dbg(); await page.mouse.up(); await settle(); return d;
+    };
+    const off = await midDrag();
+    await page.click('#fx');
+    const on = await midDrag();
+    check('Effects button keeps glow and blur on while moving', off.lite === true && on.fx === true && on.lite === false
+      && await page.getAttribute('#fx', 'aria-pressed') === 'true', `off: lite=${off.lite}, on: lite=${on.lite}`);
+    await page.click('#fx');
+
     const cdp = await ctx.newCDPSession(page);
     const touch = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([x, y], id) => ({ x, y, id })) });
     a = await dbg();
