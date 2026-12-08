@@ -57,6 +57,11 @@
   #actions button:hover { background: rgba(20,40,48,.7); }
   #actions button:focus-visible { outline: 2px solid #5fe8ff; outline-offset: 3px; }
   #resetview { border-color: rgba(255,255,255,.4) !important; box-shadow: none !important; }
+  #mode { display: flex; padding: 3px; border-radius: 999px; background: rgba(10,16,20,.55);
+    border: 1px solid rgba(95,232,255,.65); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
+  #mode button { min-height: 36px; padding: 0 16px; border: 0; background: transparent; box-shadow: none;
+    -webkit-backdrop-filter: none; backdrop-filter: none; }
+  #mode button[aria-pressed="true"] { background: #5fe8ff; color: #06222a; }
   #hint { position: fixed; left: 50%; bottom: 102px; transform: translateX(-50%); pointer-events: none;
     max-width: calc(100vw - 32px); text-align: center; padding: 8px 16px; border-radius: 999px;
     font: 500 13px "Inter", system-ui, sans-serif; color: #eafcff; background: rgba(10,16,20,.5);
@@ -89,6 +94,10 @@
     #mapwrap { left: 18px; bottom: 18px; width: 140px; height: 140px; }
     #gen { display: none; }
     #actions { bottom: 22px; }
+    #actions button { padding: 0 16px; }
+    #mode button { padding: 0 14px; }
+    #newseed kbd { display: none; }
+    #boost i { width: 14px; }
     #hint { bottom: 80px; }
   }
   @media (max-width: 600px) {
@@ -107,9 +116,10 @@
     #speed .u { font-size: 10px; }
     #boost i { width: 14px; height: 5px; }
     #mapwrap { left: 14px; bottom: 76px; width: 96px; height: 96px; }
-    #actions { bottom: 16px; }
-    #actions button { font-size: 14px; padding: 0 18px; }
-    #newseed kbd { display: none; }
+    #actions { bottom: 16px; gap: 8px; }
+    #actions button { font-size: 13.5px; padding: 0 13px; }
+    #mode button { padding: 0 12px; }
+    .long { display: none; }
     #hint { top: 100px; bottom: auto; font-size: 12.5px; border-radius: 14px; }
   }
 </style>
@@ -145,12 +155,16 @@
 <div class="hud mono" id="gen">GENERATED LIVE · <b id="chunks">—</b> · 0 TEXTURE FILES · 0 MODEL FILES</div>
 <div id="hint"></div>
 <div id="actions">
-  <button id="resetview" type="button" hidden>Reset view</button>
+  <div id="mode" role="group" aria-label="What dragging does">
+    <button type="button" data-mode="orbit" aria-pressed="true">Orbit</button>
+    <button type="button" data-mode="pan" aria-pressed="false">Pan</button>
+  </div>
+  <button id="resetview" type="button" hidden>Reset<span class="long"> view</span></button>
   <button id="newseed" type="button">New canyon<kbd>N</kbd></button>
 </div>
 
 <div id="loading" class="on"><div id="loadmsg">Generating canyon</div></div>
 
-<script type="module" src="./scene.js"></script>
+<script type="module" src="./scene.js?v=3"></script>
 </body>
 </html>

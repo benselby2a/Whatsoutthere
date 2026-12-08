@@ -25,11 +25,13 @@ build step). On GitHub Pages it lives at `/canyon/` next to the main app.
 |---|---|---|
 | Orbit around the ship | drag with one finger | drag |
 | Zoom | pinch | scroll wheel |
-| Pan | drag with two fingers | right-drag |
+| Pan | drag with two fingers | right-drag or Shift-drag |
+| Make a plain drag pan instead of orbit | **Orbit / Pan** switch | **Orbit / Pan** switch or **P** |
 | Back to the opening shot | **Reset view** button | **Reset view** button or **R** |
 
-The camera can't pass through the canyon walls or floor, and panning stays within about
-45 m of the ship. Frames are drawn only while the camera moves, at reduced resolution
+The camera can't pass through the canyon walls or floor: orbiting or zooming into rock
+slides the camera in toward the ship, and panning stops at the rock surface. Panning stays
+within about 45 m of the ship. Frames are drawn only while the camera moves, at reduced resolution
 during the drag, then one full-resolution frame once it settles (`?fast=1` changes the
 moving resolution). Shadows are drawn once per canyon, since nothing in the scene moves.
 

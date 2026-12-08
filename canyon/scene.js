@@ -3,7 +3,8 @@
 // time from maths + noise: no texture or model files are used.
 //
 // Seed:   #seed-5eed142 in the URL (or ?seed=0x5EED142), or press "New canyon" / N.
-// Camera: drag to orbit, pinch / scroll to zoom, two-finger / right-drag to pan, R resets.
+// Camera: drag to orbit, pinch / scroll to zoom, two-finger / right- / Shift-drag to pan, R resets.
+//         The Orbit / Pan switch (or P) makes a plain one-finger or mouse drag pan instead.
 // Tuning: optional query params — elev, az, exp, fov, bloom, thresh, blur, bump, turb, ray,
 //         hemi, sun, fogd, fog, ship, arch, lat, hover, bank, camback, camh, camlat,
 //         camroll, lookahead, looky, dpr.
@@ -674,7 +675,14 @@ function layout() {
 function stepCamera() {
   const { camera } = world;
   let changed = controls.update();
-  if (!world.isFree(camera.position) && world.isFree(controls.target)) {
+  if (!world.isFree(controls.target)) {
+    // panned into rock or under the floor: undo this step, so panning stops at the surface
+    controls.target.copy(world.lastTarget);
+    camera.position.copy(world.lastCam);
+    camera.lookAt(controls.target);
+    changed = false;
+  } else if (!world.isFree(camera.position)) {
+    // orbited or zoomed into rock: slide the camera in toward the pivot until it's clear
     const from = controls.target, to = tmpA.copy(camera.position);
     let lo = 0, hi = 1;
     for (let k = 0; k < 10; k++) { const m = (lo + hi) / 2; tmpB.lerpVectors(from, to, m); if (world.isFree(tmpB)) lo = m; else hi = m; }
@@ -682,6 +690,8 @@ function stepCamera() {
     camera.lookAt(controls.target);
     changed = true;
   }
+  world.lastTarget.copy(controls.target);
+  world.lastCam.copy(camera.position);
   if (world.touched && world.roll !== 0) {
     world.roll = Math.abs(world.roll) < 1e-4 ? 0 : world.roll * 0.85;
     changed = true;
@@ -709,16 +719,19 @@ function attachControls() {
   controls.dampingFactor = 0.12;
   controls.rotateSpeed = 0.7;
   controls.zoomSpeed = 0.9;
-  controls.panSpeed = 0.8;
+  controls.panSpeed = 1;
   controls.minDistance = 5;
   controls.maxDistance = 70;
   controls.maxPolarAngle = Math.PI * 0.53;
+  applyMode();
   controls.update();
   controls.saveState();
+  world.lastTarget = controls.target.clone();
+  world.lastCam = camera.position.clone();
   camera.rotateZ(world.roll);
   controls.addEventListener('start', () => {
     moving = true; world.touched = true;
-    hint.classList.add('gone'); resetBtn.hidden = false;
+    hint?.classList.add('gone'); if (resetBtn) resetBtn.hidden = false;
     setDpr(FAST_DPR); kick();
   });
   controls.addEventListener('end', () => { moving = false; kick(); });
@@ -730,9 +743,27 @@ function resetView() {
   controls.reset();
   world.roll = world.roll0; world.touched = false;
   world.camera.rotateZ(world.roll);
-  resetBtn.hidden = true;
+  if (resetBtn) resetBtn.hidden = true;
   setDpr(DPR); renderWorld(); kick();
 }
+
+// Orbit / Pan switch: decides what a plain one-finger (or left-mouse) drag does.
+// Two fingers always pinch-zoom, plus pan (orbit mode) or rotate (pan mode).
+let panMode = false;
+const modeBtns = document.querySelectorAll('#mode button');
+function applyMode() {
+  if (!controls) return;
+  controls.mouseButtons.LEFT = panMode ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+  controls.mouseButtons.RIGHT = panMode ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+  controls.touches.ONE = panMode ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
+  controls.touches.TWO = panMode ? THREE.TOUCH.DOLLY_ROTATE : THREE.TOUCH.DOLLY_PAN;
+}
+function setMode(pan) {
+  panMode = pan;
+  for (const b of modeBtns) b.setAttribute('aria-pressed', String((b.dataset.mode === 'pan') === pan));
+  applyMode();
+}
+for (const b of modeBtns) b.addEventListener('click', () => setMode(b.dataset.mode === 'pan'));
 
 function disposeWorld(w) {
   w.scene.traverse((o) => {
@@ -762,7 +793,7 @@ async function generate(seed) {
     if (dprNow !== DPR) { dprNow = DPR; renderer.setPixelRatio(DPR); }
     world = buildWorld(seed);
     attachControls();
-    resetBtn.hidden = true;
+    if (resetBtn) resetBtn.hidden = true;
     renderer.shadowMap.needsUpdate = true;
     layout();
     renderer.getContext().finish();
@@ -793,15 +824,16 @@ function newCanyon() {
   try { location.hash = 'seed-' + s.toString(16); } catch { /* hash is optional */ }
 }
 
-hint.textContent = matchMedia('(pointer: coarse)').matches
-  ? 'Drag to look around · pinch to zoom · two fingers to pan'
-  : 'Drag to look around · scroll to zoom · right-drag to pan';
+if (hint) hint.textContent = matchMedia('(pointer: coarse)').matches
+  ? 'Drag to look around · pinch to zoom · two fingers (or the Pan switch) to pan'
+  : 'Drag to look around · scroll to zoom · right-drag, Shift-drag or the Pan switch to pan';
 document.getElementById('newseed').addEventListener('click', newCanyon);
-resetBtn.addEventListener('click', resetView);
+resetBtn?.addEventListener('click', resetView);
 addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === 'n' || e.key === 'N') newCanyon();
   if (e.key === 'r' || e.key === 'R') resetView();
+  if (e.key === 'p' || e.key === 'P') setMode(!panMode);
 });
 // stop Safari turning a pinch on the canvas into a page zoom
 for (const ev of ['gesturestart', 'gesturechange']) document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
@@ -813,7 +845,8 @@ addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setT
 window.__canyonDebug = () => world && controls && {
   cam: world.camera.position.toArray().map((v) => +v.toFixed(2)),
   target: controls.target.toArray().map((v) => +v.toFixed(2)),
-  inside: world.isFree(world.camera.position), dpr: dprNow, renders, looping: rafId !== 0,
+  inside: world.isFree(world.camera.position), targetInside: world.isFree(controls.target),
+  dpr: dprNow, renders, looping: rafId !== 0, panMode,
 };
 
 generate(seedFromLocation());
