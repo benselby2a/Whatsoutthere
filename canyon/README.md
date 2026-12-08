@@ -43,27 +43,43 @@ straight back to single frames.
 
 ## How the frame is made
 
-1. **Racing line** — a smooth curve built from a few seeded sine waves.
-2. **Canyon walls** — every 2 m along the curve a cross-section is computed (floor,
-   rubble slope, cliff bands with ledges, rim, plateau) and the slices are stitched into
-   one mesh, then roughened with noise (bulges, vertical fluting, layer grooves).
-3. **Rock shading** — one shader: colour bands by height, so rock layers line up across
-   both walls and ledges sit at layer changes; dark streaks on steep faces; sand on flats.
-   The noise behind the colours and surface grit is computed once at start-up into a small
-   tiling 3D texture (64³), so each pixel does a few texture lookups instead of working the
-   noise out from scratch every frame.
-   Fine grit fades out where a pixel covers more rock than the grit's own size.
-4. **Baked light** — computed once per canyon, in each 2 m cross-section: how much sky each
+1. **Racing line**: a smooth curve built from a few seeded sine waves.
+2. **Canyon walls**: every 2 m along the curve a cross-section is computed (floor,
+   rubble slope, cliff walls with ledges, rim, plateau) and the slices are stitched into
+   one mesh. The walls are shaped the way erosion shapes them: a seeded stack of hard and
+   soft rock beds (hard beds stand out as cliff bands, soft beds wear back and undercut the
+   hard bed above, at the same heights on both walls), vertical joints that split the walls
+   into blocks 6–20 m wide with cracks between them, then noise for bulges and fluting.
+3. **Floor**: a winding dry wash (a flood channel about a metre deep) with pale dried
+   mud, gravel and rounded river stones in it, and sand drifts piled against the bigger
+   boulders with a tail downwind.
+4. **Rock shading**: one shader with colour bands by height, so rock layers line up across
+   both walls; soft beds darker and shalier; dark streaks on steep faces; sand on flats.
+   Close to the camera it adds cracks (joints on walls, mud polygons in the wash) and
+   grain. The noise behind it is computed once at start-up into a small tiling 3D texture
+   (64³), so each pixel does a few texture lookups instead of working noise out every
+   frame. Fine detail fades out where a pixel covers more rock than the detail's own size.
+5. **Baked light**: computed once per canyon, in each 2 m cross-section: how much sky each
    point sees past the walls and ledges (deep floors and low walls get less ambient light),
    creases between neighbouring cross-sections, contact shadow under boulders, and sunlight
    bounced off the sunlit rock (the orange glow in a canyon's shadows; one bounce, scaled up
    to stand in for the rest). Stored per vertex, so it costs nothing per frame.
-5. **Scatter** — boulders (noisy spheres sliced by random planes) and pebbles, placed
-   from the seed and drawn as instanced meshes.
-6. **Set pieces** — a natural arch and race gates at fixed distances ahead of the ship.
-7. **Sky and light** — a simulated sky, fog, and a sun placed to light the outer wall of
-   the bend. The ship's reflections use the same generated sky.
-7. **Post-processing** — bloom on the bright parts and a radial speed blur.
+6. **Scatter**: boulders in three shapes (broken chunks, flat slabs fallen from the rock
+   beds, flood-rounded stones) and pebbles, placed from the seed, drawn as instanced meshes.
+7. **Plants**: desert scrub on the floor, rubble slopes and ledges, and junipers on ledges
+   and the rim, placed on flat spots of the actual canyon mesh.
+8. **Set pieces**: a natural arch and race gates at fixed distances ahead of the ship.
+9. **Sky and light**: a simulated sky, a cloud layer, and a sun placed to light the outer
+   wall of the bend. The clouds cast matching shadows on the rock (both come from the same
+   function). The ship's reflections use the same generated sky.
+10. **Atmosphere** (post-processing, from each pixel's depth): haze that turns from warm
+   dust to pale blue-grey with distance, extra dust pooled low in the canyon, and light
+   shafts: each view ray is checked against the sun's shadow map, so the dust glows where
+   sunlight crosses it and stays dark in shade.
+11. **Post-processing**: bloom on the bright parts and a radial speed blur.
+
+The page downloads no textures, models or other assets: everything above is built from the
+seed when the page loads (only the three.js library and two fonts are fetched).
 
 The camera position is chosen automatically by searching the path for a good bend.
 
@@ -81,7 +97,11 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `blur` | radial speed blur | 0.045 |
 | `bump` | rock surface detail strength | 1.1 |
 | `turb`, `ray` | sky haze / blueness | 3.2, 2.4 |
-| `fogd` | fog density | 0.0011 |
+| `fogd` | haze density | 0.0011 |
+| `haze` | extra dust low in the canyon | 0.0016 |
+| `shafts` | light-shaft strength (0 = off) | 0.09 |
+| `clouds` | `0` for a clear sky | on |
+| `cloudb` | cloud brightness | 2.6 |
 | `dpr` | render resolution multiplier | device, capped at 2 |
 | `stats` | show frame times while the camera moves | off |
 | `accum` | frames averaged when the camera stops (0 = off) | 32 |

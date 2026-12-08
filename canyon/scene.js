@@ -9,7 +9,8 @@
 //         hemi, sun, fogd, fog, ship, arch, lat, hover, bank, camback, camh, camlat,
 //         camroll, lookahead, looky, dpr, stats (shows frame times while the camera moves),
 //         noise=live (old per-pixel noise, for comparing speed), accum (frames averaged when
-//         still, 0 = off), penumbra (sun radius in degrees, for soft shadows), bake=0, ao, bounce.
+//         still, 0 = off), penumbra (sun radius in degrees, for soft shadows), bake=0, ao, bounce,
+//         haze (dust low in the canyon), shafts (light-shaft strength), clouds=0, cloudb.
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
@@ -18,8 +19,8 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
-import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
-import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { mergeVertices, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 const Q = new URLSearchParams(location.search);
@@ -90,14 +91,32 @@ function makeNoiseTexture() {
 // ?noise=live switches back to working the noise out per pixel (the old, slower way), so the
 // two can be compared on a device with ?stats.
 const LIVE_NOISE = Q.get('noise') === 'live';
-const NOISE_TEX = LIVE_NOISE ? null : makeNoiseTexture();
+const NOISE_TEX = makeNoiseTexture();   // the clouds always use it
 
 // ---------------------------------------------------------------- rock shading (GLSL)
-const ROCK_GLSL = /* glsl */`
-varying vec3 vWPos;
-varying vec3 vWNorm;
-uniform float uBump;
+// clouds: one layer at CLOUD_H, from the cached noise; the same function draws them in the sky
+// and casts their shadows on the canyon, so the two always line up
+const CLOUD_H = 1800;
+const CLOUD = { cover: { value: 0.55 }, off: { value: new THREE.Vector2() }, sun: { value: new THREE.Vector3(0, 1, 0) } };
+const CLOUD_GLSL = /* glsl */`
 uniform highp sampler3D uNoise;
+uniform float uCloudCover;
+uniform vec2 uCloudOff;
+uniform vec3 uSunW;
+#define CLOUD_H ${CLOUD_H}.0
+float cloudAt(vec2 xz){
+  vec2 q = (xz + uCloudOff) * 0.00045;
+  float n = texture(uNoise, vec3(q, 0.37) * 0.0625).r * 0.75 + texture(uNoise, vec3(q * 3.1, 0.81) * 0.0625).g * 0.3
+          + texture(uNoise, vec3(q * 9.7, 0.13) * 0.0625).b * 0.12;
+  return smoothstep(uCloudCover, uCloudCover + 0.09, n);
+}
+float cloudShadow(vec3 p){
+  vec2 hit = p.xz + uSunW.xz * ((CLOUD_H - p.y) / max(uSunW.y, 0.05));
+  return 1.0 - 0.72 * cloudAt(hit);
+}
+`;
+const ROCK_GLSL = /* glsl */`
+uniform float uBump;
 #ifdef LIVE_NOISE
 float hash13(vec3 p){ p = fract(p*0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
 float vnoise(vec3 x){
@@ -135,7 +154,7 @@ vec4 nzs(vec3 q){
 #define GRIT_FINE(q) (0.11*nzs(q).g)   // finer grit at an unrelated scale, so the tile doesn't show
 #endif
 vec3 toLin(vec3 c){ return pow(c, vec3(2.2)); }
-vec3 rockColor(vec3 p, vec3 n){
+vec3 rockColor(vec3 p, vec3 n, vec2 surf){
   float warp = (NZ_R(p*0.01) - 0.5)*8.0 + (NZ_V(p*0.07) - 0.5)*2.0;
   float h = p.y + warp;
   vec3 c = vec3(0.46,0.34,0.34);                                   // purple-grey shale
@@ -153,56 +172,119 @@ vec3 rockColor(vec3 p, vec3 n){
   float flat_ = smoothstep(0.70, 0.9, n.y);
   vec3 sand = vec3(0.86,0.63,0.44) * (0.86 + 0.28*NZ_V(p*0.6));
   c = mix(c, sand, flat_ * (0.55 + 0.45*smoothstep(0.4,0.6,NZ_R(p*0.05))));
+  c *= mix(vec3(1.0), vec3(0.84, 0.77, 0.80), surf.y);              // soft beds: darker, shaly
+  c = mix(c, vec3(0.76, 0.68, 0.58), surf.x * 0.85);                 // pale dried mud in the wash
   return toLin(c);
+}
+// crack network: distance to the nearest cell edge (F2 - F1) of a 2D Voronoi pattern
+vec2 hash22(vec2 p){ vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
+float crackEdge(vec2 x){
+  vec2 n = floor(x), f = fract(x); float f1 = 8.0, f2 = 8.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 g = vec2(float(i), float(j)), r = g + hash22(n + g) - f; float d = dot(r, r);
+    if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) f2 = d;
+  }
+  return sqrt(f2) - sqrt(f1);
 }
 `;
 // baked light: ?bake=0 turns it off; ?ao and ?bounce scale the sky shadowing and bounce light.
 // Bounce is single-bounce maths scaled up (3.5x) to stand in for the many bounces between walls.
 const BAKE = num('bake', 1) > 0, AO_K = num('ao', 0.55), BOUNCE_K = num('bounce', 3.5);
-function makeRockMaterial() {
-  const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.93, metalness: 0 });
-  m.defines = {};
-  if (LIVE_NOISE) m.defines.LIVE_NOISE = '';
+// Shared shader additions for rock and plants: world position, baked light, cloud shadows.
+function patchCommon(m, sh) {
+  sh.uniforms.uNoise = { value: NOISE_TEX };
+  sh.uniforms.uBounce = m.userData.bounce;
+  sh.uniforms.uCloudCover = CLOUD.cover; sh.uniforms.uCloudOff = CLOUD.off; sh.uniforms.uSunW = CLOUD.sun;
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', `#include <common>
+      varying vec3 vWPos;
+      varying vec3 vWNorm;
+      varying vec2 vSurf;
+      #ifndef USE_INSTANCING
+        attribute vec2 aSurf;   // (in the wash, in a soft rock bed)
+      #endif
+      #ifdef USE_BAKE
+        attribute vec2 aBake;   // x: sky visibility, y: bounce light (per vertex, or per instance)
+        varying vec2 vBake;
+      #endif`)
+    .replace('#include <project_vertex>', `#include <project_vertex>
+      #ifdef USE_BAKE
+        vBake = aBake;
+        #ifdef USE_INSTANCING
+          vBake.x *= mix(0.5, 1.0, smoothstep(-0.55, 0.6, position.y));   // an instance's own underside
+        #endif
+      #endif
+      #ifdef USE_INSTANCING
+        vSurf = vec2(0.0);
+      #else
+        vSurf = aSurf;
+      #endif
+      vec4 wp_ = vec4(transformed, 1.0);
+      #ifdef USE_INSTANCING
+        wp_ = instanceMatrix * wp_;
+      #endif
+      vWPos = (modelMatrix * wp_).xyz;
+      vWNorm = inverseTransformDirection(transformedNormal, viewMatrix);`);
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', `#include <common>
+      varying vec3 vWPos;
+      varying vec3 vWNorm;
+      varying vec2 vSurf;
+      #ifdef USE_BAKE
+        varying vec2 vBake;
+        uniform vec3 uBounce;
+      #endif
+      ${CLOUD_GLSL}`)
+    .replace('#include <aomap_fragment>', `
+      {
+        float cs = cloudShadow(vWPos);
+        reflectedLight.directDiffuse *= cs;
+        reflectedLight.directSpecular *= cs;
+      }
+      #ifdef USE_BAKE
+        reflectedLight.indirectDiffuse *= vBake.x;
+        reflectedLight.indirectDiffuse += uBounce * vBake.y * BRDF_Lambert(material.diffuseColor);
+      #endif
+      #include <aomap_fragment>`);
+}
+function bakedDefines(m) {
+  m.defines = m.defines || {};
   if (BAKE) m.defines.USE_BAKE = '';
   m.userData.bounce = { value: new THREE.Color(0, 0, 0) };
+}
+
+function makeRockMaterial() {
+  const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.93, metalness: 0 });
+  bakedDefines(m);
+  if (LIVE_NOISE) m.defines.LIVE_NOISE = '';
   m.onBeforeCompile = (sh) => {
     sh.uniforms.uBump = { value: num('bump', 1.1) };
-    sh.uniforms.uNoise = { value: NOISE_TEX };
-    sh.uniforms.uBounce = m.userData.bounce;
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', `#include <common>
-        varying vec3 vWPos;
-        varying vec3 vWNorm;
-        #ifdef USE_BAKE
-          attribute vec2 aBake;   // x: sky visibility, y: bounce light (per vertex, or per boulder)
-          varying vec2 vBake;
-        #endif`)
-      .replace('#include <project_vertex>', `#include <project_vertex>
-        #ifdef USE_BAKE
-          vBake = aBake;
-          #ifdef USE_INSTANCING
-            vBake.x *= mix(0.5, 1.0, smoothstep(-0.55, 0.6, position.y));   // a boulder's own underside
-          #endif
-        #endif
-        vec4 wp_ = vec4(transformed, 1.0);
-        #ifdef USE_INSTANCING
-          wp_ = instanceMatrix * wp_;
-        #endif
-        vWPos = (modelMatrix * wp_).xyz;
-        vWNorm = inverseTransformDirection(transformedNormal, viewMatrix);`);
+    // rock code goes in first, so the shared block (which declares the noise texture) lands above it
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\n' + ROCK_GLSL);
+    patchCommon(m, sh);
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\n' + ROCK_GLSL + `
-        #ifdef USE_BAKE
-          varying vec2 vBake;
-          uniform vec3 uBounce;
-        #endif`)
-      .replace('#include <aomap_fragment>', `
-        #ifdef USE_BAKE
-          reflectedLight.indirectDiffuse *= vBake.x;
-          reflectedLight.indirectDiffuse += uBounce * vBake.y * BRDF_Lambert(material.diffuseColor);
-        #endif
-        #include <aomap_fragment>`)
-      .replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb = rockColor(vWPos, normalize(vWNorm));')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        vec3 nW = normalize(vWNorm);
+        float pxW = length(fwidth(vWPos));        // metres of rock per pixel
+        float camDist = length(vViewPosition);
+        diffuseColor.rgb = rockColor(vWPos, nW, vSurf);
+        // close-up detail: cracks (walls: joints and bedding; the wash: dried-mud polygons) and grain
+        float gCrack = 0.0;
+        {
+          float flatG = smoothstep(0.6, 0.8, nW.y);
+          vec2 tw = normalize(vec2(-nW.z, nW.x) + 1e-5);
+          vec2 cq = mix(vec2(dot(vWPos.xz, tw) / 2.4, vWPos.y / 1.5), vWPos.xz / mix(3.0, 0.7, vSurf.x), flatG);
+          float cw = length(fwidth(cq));           // (derivatives before the branch)
+          float near = (1.0 - smoothstep(35.0, 60.0, camDist)) * (1.0 - smoothstep(0.06, 0.14, pxW));
+          if (near > 0.0) {
+            float e = crackEdge(cq);
+            float wid = mix(0.045, 0.06, vSurf.x * flatG);
+            float strength = mix(0.85 * smoothstep(0.38, 0.52, NZ_R(vWPos * 0.15)), mix(0.15, 1.0, vSurf.x), flatG);
+            gCrack = (1.0 - smoothstep(wid, wid + max(cw * 1.2, 0.01), e)) * strength * near;
+          }
+          diffuseColor.rgb *= 1.0 - 0.55 * gCrack;
+          diffuseColor.rgb *= 1.0 + 0.22 * (NZ_V(vWPos * 6.0) - 0.5) * (1.0 - smoothstep(0.012, 0.04, pxW));
+        }`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
         {
           // fade the surface detail out by distance, and where a pixel covers more rock than the
@@ -212,10 +294,12 @@ function makeRockMaterial() {
           if (fade > 0.0) {
             vec3 Pw = vWPos;
             float fl = smoothstep(0.82, 0.96, normalize(vWNorm).y);
-            // grit, vertical fluting on the walls, and wind ripples on flat sand
+            // grit, vertical fluting on the walls, wind ripples on flat sand, cracks, fine grain
             float grit = NZS_R(Pw*0.35) + GRIT_FINE(Pw*1.47 + 5.3);
             float hb = grit*0.7*(1.0-0.7*fl) + NZS_B(Pw*vec3(0.1,0.8,0.1))*1.1*(1.0-fl)
-                     + fl * 0.16 * sin(dot(Pw.xz, vec2(0.83,0.55))*2.4 + NZ_A(Pw*0.07)*7.0);
+                     + fl * 0.16 * sin(dot(Pw.xz, vec2(0.83,0.55))*2.4 + NZ_A(Pw*0.07)*7.0) * (1.0 - vSurf.x)
+                     - 0.22 * gCrack
+                     + 0.05 * NZ_V(Pw * 6.0) * (1.0 - smoothstep(0.012, 0.04, px));
             vec3 sp = -vViewPosition;
             vec3 dpdx = dFdx(sp), dpdy = dFdy(sp);
             float dhx = dFdx(hb), dhy = dFdy(hb);
@@ -226,6 +310,13 @@ function makeRockMaterial() {
           }
         }`);
   };
+  return m;
+}
+
+function makePlantMaterial() {
+  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0, flatShading: true });
+  bakedDefines(m);
+  m.onBeforeCompile = (sh) => patchCommon(m, sh);
   return m;
 }
 
@@ -255,6 +346,85 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = num('exp', 0.62);
 renderer.shadowMap.autoUpdate = false;   // the world is static: draw shadows once per canyon, not every frame
 const pmrem = new THREE.PMREMGenerator(renderer);
+
+// ---------------------------------------------------------------- atmosphere (post-processing)
+// Works from each pixel's depth: haze thickens with distance and turns from warm dust to a pale
+// blue-grey far away; extra dust pools low in the canyon (thinning with height); and light shafts:
+// the first SHAFT_LEN metres of every view ray are checked against the sun's shadow map, so the
+// dust glows where sunlight crosses it and stays dark in shadow (under the arch, beside walls).
+const SHAFT_STEPS = 8, SHAFT_LEN = 700;
+class AtmospherePass extends Pass {
+  constructor(camera, sun, sunDir) {
+    super();
+    this.camera = camera; this.sun = sun;
+    const lin = (hex) => new THREE.Color().setStyle(hex, THREE.SRGBColorSpace);
+    this.material = new THREE.ShaderMaterial({
+      defines: { STEPS: SHAFT_STEPS },
+      uniforms: {
+        tDiffuse: { value: null }, tDepth: { value: null }, tShadow: { value: null },
+        uProjInv: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() }, uShadowMat: { value: new THREE.Matrix4() },
+        uCamPos: { value: new THREE.Vector3() }, uSunDir: { value: sunDir.clone() },
+        uSunCol: { value: sun.color.clone().multiplyScalar(sun.intensity) },
+        uDust: { value: lin(Q.get('fog') ?? '#c9a98d') }, uFar: { value: lin('#b4bfca') },
+        uDens: { value: num('fogd', 0.0011) }, uHaze: { value: num('haze', 0.0016) }, uHazeH: { value: 30 },
+        uScatter: { value: num('shafts', 0.09) }, uFrame: { value: 0 }, uHasShadow: { value: 0 },
+      },
+      vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: /* glsl */`
+        #include <packing>
+        uniform sampler2D tDiffuse, tDepth, tShadow;
+        uniform mat4 uProjInv, uCamWorld, uShadowMat;
+        uniform vec3 uCamPos, uSunDir, uSunCol, uDust, uFar;
+        uniform float uDens, uHaze, uHazeH, uScatter, uFrame, uHasShadow;
+        varying vec2 vUv;
+        float ign(vec2 p){ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+        float litAt(vec3 p){
+          vec4 sc = uShadowMat * vec4(p, 1.0);
+          vec3 c = sc.xyz / sc.w;
+          if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
+          return step(c.z - 0.0015, unpackRGBAToDepth(texture2D(tShadow, c.xy)));
+        }
+        void main(){
+          vec4 col = texture2D(tDiffuse, vUv);
+          float z = texture2D(tDepth, vUv).x;
+          if (z >= 1.0) { gl_FragColor = col; return; }           // sky and clouds
+          vec4 v = uProjInv * vec4(vUv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0); v /= v.w;
+          vec3 wp = (uCamWorld * v).xyz, rd = wp - uCamPos;
+          float d = length(rd); rd /= d;
+          // transmittance: overall haze (as the old fog), times dust that thins with height
+          float b = uDens * d, T = exp(-b * b);
+          float yc = max(uCamPos.y, -2.0), yp = max(wp.y, -2.0), dy = yp - yc;
+          float ec = exp(-yc / uHazeH), ep = exp(-yp / uHazeH);
+          T *= exp(-uHaze * d * (abs(dy) > 0.01 ? uHazeH * (ec - ep) / dy : ec));
+          // light shafts: share of the ray (first part) that is in sunlight
+          float lit = 1.0;
+          if (uHasShadow > 0.5) {
+            float L = min(d, ${SHAFT_LEN}.0), j = fract(ign(gl_FragCoord.xy) + uFrame * 0.618034);
+            lit = 0.0;
+            for (int i = 0; i < STEPS; i++) lit += litAt(uCamPos + rd * (L * (float(i) + j) / float(STEPS)));
+            lit /= float(STEPS);
+          }
+          float mu = max(dot(rd, uSunDir), 0.0);
+          vec3 air = mix(uDust, uFar, smoothstep(150.0, 1500.0, d)) * mix(0.75, 1.0, lit)
+                   + uSunCol * uScatter * (0.35 + 1.4 * pow(mu, 6.0)) * lit;
+          gl_FragColor = vec4(mix(air, col.rgb, T), col.a);
+        }`,
+      depthTest: false, depthWrite: false,
+    });
+    this.fsQuad = new FullScreenQuad(this.material);
+  }
+  render(renderer, writeBuffer, readBuffer) {
+    const u = this.material.uniforms, cam = this.camera, sh = this.sun.shadow;
+    u.tDiffuse.value = readBuffer.texture; u.tDepth.value = readBuffer.depthTexture;
+    u.uProjInv.value.copy(cam.projectionMatrixInverse); u.uCamWorld.value.copy(cam.matrixWorld);
+    u.uCamPos.value.setFromMatrixPosition(cam.matrixWorld);
+    u.tShadow.value = sh.map ? sh.map.texture : null; u.uHasShadow.value = sh.map ? 1 : 0;
+    u.uShadowMat.value.copy(sh.matrix);
+    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+    this.fsQuad.render(renderer);
+  }
+  dispose() { this.material.dispose(); this.fsQuad.dispose(); }
+}
 
 // ================================================================ build a whole world from a seed
 function buildWorld(SEED) {
@@ -312,12 +482,68 @@ function buildWorld(SEED) {
     }
     return x;
   }
+  // rock beds: hard layers stand out as cliff bands; soft ones wear back, deepest just under the
+  // hard layer above (an undercut). Same heights on both walls and all along the canyon, like
+  // real strata. Each entry is a soft bed: [bottom, top, depth].
+  const BEDS = [];
+  {
+    let h = TALUS_H + 1 + rand() * 3;
+    while (h < RIM - 4) {
+      h += 2 + rand() * 6;                          // a hard bed...
+      const soft = 0.8 + rand() * 2.6;              // ...then a soft one
+      if (h + soft > RIM - 3) break;
+      if (!LEDGES.some((Lh) => h + soft > Lh - 1 && h < Lh + 2.5)) BEDS.push([h, h + soft, 0.8 + rand() * 2.4]);
+      h += soft;
+    }
+  }
+  let bedSoft = 0;   // set by bedRecess: how much the last point lies in a soft bed (0..1)
+  function bedRecess(s, h) {
+    let r = 0; bedSoft = 0;
+    for (let b = 0; b < BEDS.length; b++) {
+      const [h0, h1, d] = BEDS[b];
+      if (h < h0 - 0.2 || h > h1 + 0.2) continue;
+      const t = smooth(h0 - 0.15, h0 + 0.35, h) * (1 - smooth(h1 - 0.3, h1 + 0.12, h));
+      r += t * d * (0.55 + 0.45 * (h - h0) / (h1 - h0)) * (0.7 + 0.6 * (0.5 + n1(s / 160, 60 + b)));
+      bedSoft = Math.max(bedSoft, t);
+    }
+    return r;
+  }
+  // vertical joints: the walls split into blocks 6-20 m wide; each block (per ledge band) sits a
+  // little further back or forward, with a crack between blocks. Only ever recesses into the rock.
+  const JOINTS = [-1, 1].map(() => { const J = []; for (let s = -20 * rand(); s < L + 40; s += 6 + rand() * 14) J.push(s); return J; });
+  const hash3 = (a, b, c) => {
+    let h = Math.imul((a * 73856093) ^ (b * 19349663) ^ (c * 83492791) ^ SEED, 0x9E3779B1);
+    h ^= h >>> 15; h = Math.imul(h, 0x85EBCA77); h ^= h >>> 13;
+    return (h >>> 0) / 4294967296;
+  };
+  function jointRecess(s, side, h) {
+    const J = JOINTS[side > 0 ? 1 : 0];
+    let lo = 0, hi = J.length - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (J[m] <= s) lo = m; else hi = m; }
+    let g = 0; for (const Lh of LEDGES) if (h > Lh + 0.6) g++;
+    const off = (c) => 2.2 * Math.pow(hash3(c, g, side > 0 ? 1 : 2), 1.5);
+    const a = J[lo], b = J[hi];
+    let o = off(lo);
+    if (s > b - 1.5) o += (off(lo + 1) - o) * smooth(b - 1.5, b + 1.5, s);
+    if (s < a + 1.5) o = off(lo - 1) + (o - off(lo - 1)) * smooth(a - 1.5, a + 1.5, s);
+    return o + 0.9 * (1 - smooth(0, 1.6, Math.min(s - a, b - s)));   // the crack itself
+  }
+  // the dry wash: a winding flood channel cut into the floor
+  const washC = (s, wl, wr) => Math.min(wr - 6, Math.max(-(wl - 6), 9 * n1(s / 150, 70) + 4 * n1(s / 55, 71)));
+  const washW = (s) => 7 + 3 * n1(s / 90, 72);
+  const washD = (s) => 1.15 + 0.35 * n1(s / 120, 73);
+  function washAt(s, lat) {   // 0..1: how far into the channel a floor point is
+    const w = washW(s), c = washC(s, sideParams(s, -1).w, sideParams(s, 1).w);
+    return 1 - smooth(0.32 * w, 0.5 * w + 1.0, Math.abs(lat - c));
+  }
+
   // fixed sample template so every station has the same vertex count
-  const FLOOR_F = [0.1, 0.22, 0.34, 0.46, 0.58, 0.7, 0.8, 0.9, 0.97];
+  const FLOOR_F = Array.from({ length: 16 }, (_, i) => 0.04 + 0.94 * (i / 15));
   const TALUS_F = [0.12, 0.26, 0.4, 0.55, 0.7, 0.85, 1.0];
   let WALL_H = [];
-  for (let h = TALUS_H + 1.25; h < RIM; h += 1.25) WALL_H.push(h);
+  for (let h = TALUS_H + 1.25; h < RIM; h += 2) WALL_H.push(h);
   for (const Lh of LEDGES) for (const d of [-0.4, 0, 0.4, 0.8, 1.2, 1.6, 2.5, 4, 6]) WALL_H.push(Lh + d);
+  for (const [h0, h1] of BEDS) for (const h of [h0 - 0.15, h0 + 0.35, (h0 + h1) / 2, h1 - 0.3, h1 + 0.12]) WALL_H.push(h);
   WALL_H.push(RIM);
   WALL_H.sort((a, b) => a - b);
   WALL_H = WALL_H.filter((h, i, a) => i === 0 || h - a[i - 1] > 0.2);
@@ -332,10 +558,10 @@ function buildWorld(SEED) {
     for (const f of PLAT_F) out.push({ x: xr + 2 + Math.pow(f, 1.4) * 190, h: RIM + 0.8 * (1 - Math.exp(-f * 25)), region: 3, t: f });
     return out;
   }
-  const wallDisp = (x, y, z) => 7 * fbm3(x * 0.011, y * 0.018, z * 0.011, 4)
-    + 3.5 * fbm3(x * 0.05, y * 0.008, z * 0.05, 3)                     // vertical fluting
+  const wallDisp = (x, y, z) => 5 * fbm3(x * 0.011, y * 0.018, z * 0.011, 4)
+    + 2.5 * fbm3(x * 0.05, y * 0.008, z * 0.05, 3)                     // vertical fluting
     + 1.2 * fbm3(x * 0.14, y * 0.14, z * 0.14, 2)
-    + 0.7 * Math.sin(y * 1.1 + 2 * fbm3(x * 0.02, 0, z * 0.02, 1));   // soft-layer grooves
+    + 0.3 * Math.sin(y * 1.1 + 2 * fbm3(x * 0.02, 0, z * 0.02, 1));   // fine layer grooves
   const floorDisp = (x, z) => 0.6 * fbm3(x * 0.02, 0, z * 0.02, 3) + 0.25 * fbm3(x * 0.09, 3, z * 0.09, 2);
   const plateauDisp = (x, z) => 7 * fbm3(x * 0.006, 7, z * 0.006, 4) + 2 * fbm3(x * 0.03, 9, z * 0.03, 3);
 
@@ -355,6 +581,8 @@ function buildWorld(SEED) {
 
   const V = sideProfile(sideParams(0, 1)).length * 2 + 1;
   const pos = new Float32Array(S * V * 3);
+  const surf = new Float32Array(S * V * 2);   // per vertex: (in the wash 0..1, in a soft bed 0..1), for the shader
+  const regJ = new Int8Array(V);              // region of each template column: 0 floor, 1 talus, 2 wall, 3 plateau
   const pw = new THREE.Vector3();
   for (let i = 0; i < S; i++) {
     const { P, R } = frames[i];
@@ -366,6 +594,11 @@ function buildWorld(SEED) {
     let vi = i * V;
     const put = (side, e) => {
       let x = e.x;
+      if (e.region === 2) {
+        x += jointRecess(s, side, e.h) + bedRecess(s, e.h);
+        surf[vi * 2 + 1] = bedSoft;
+      }
+      if (i === 0) regJ[vi] = e.region;
       if (side === inner) { const c = 0.7 * Rad; if (x > c) x = c + (x - c) * 0.15; }
       pw.copy(P).addScaledVector(R, side * x); pw.y += e.h;
       const X = pw.x, Y = pw.y, Z = pw.z;
@@ -374,7 +607,9 @@ function buildWorld(SEED) {
         pw.addScaledVector(R, side * ww * wallDisp(X, Y, Z));
         if (e.region === 1) pw.y += 0.8 * fbm3(X * 0.1, Y * 0.1, Z * 0.1, 2);
       } else if (e.region === 0) {
-        pw.y += floorDisp(X, Z);
+        const wsh = washAt(s, side * x);
+        pw.y += floorDisp(X, Z) * (1 - 0.6 * wsh) - washD(s) * wsh;
+        surf[vi * 2] = wsh;
       } else {
         const lip = Math.min(1, e.t * 6);
         pw.addScaledVector(R, side * (1 - lip) * wallDisp(X, Y, Z));
@@ -398,6 +633,7 @@ function buildWorld(SEED) {
   const canyonGeo = new THREE.BufferGeometry();
   canyonGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   canyonGeo.setIndex(new THREE.BufferAttribute(idx, 1));
+  canyonGeo.setAttribute('aSurf', new THREE.BufferAttribute(surf, 2));
   canyonGeo.computeVertexNormals();
 
   function groundAt(s, xLat) {   // approximate floor/talus height at a lateral offset
@@ -405,7 +641,7 @@ function buildWorld(SEED) {
     const p = sideParams(s, side);
     const { P, R } = frameAt(s);
     const X = P.x + R.x * xLat, Z = P.z + R.z * xLat;
-    if (x <= p.w) { const f = x / p.w; return -0.6 + 0.9 * f * f + floorDisp(X, Z); }
+    if (x <= p.w) { const f = x / p.w, wsh = washAt(s, xLat); return -0.6 + 0.9 * f * f + floorDisp(X, Z) * (1 - 0.6 * wsh) - washD(s) * wsh; }
     const f = Math.min(1, (x - p.w) / p.talusW);
     return 0.3 + (TALUS_H - 0.3) * Math.pow(f, 1.6);
   }
@@ -451,7 +687,40 @@ function buildWorld(SEED) {
   const envTex = envRT.texture;
   sky2.geometry.dispose(); sky2.material.dispose();
 
-  scene.fog = new THREE.FogExp2(new THREE.Color(Q.get('fog') ?? '#c9a98d'), num('fogd', 0.0011));
+  // (haze is drawn by the atmosphere pass in post-processing, not by scene fog)
+
+  // ---------------------------------------------- clouds: a sky layer, plus their shadows (in the rock shader)
+  CLOUD.cover.value = Q.get('clouds') === '0' ? 9 : 0.5 + rand() * 0.08;   // ?clouds=0: clear sky
+  CLOUD.off.value.set(rand() * 20000, rand() * 20000);
+  CLOUD.sun.value.copy(sunDir);
+  {
+    const cloudMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uNoise: { value: NOISE_TEX }, uCloudCover: CLOUD.cover, uCloudOff: CLOUD.off, uSunW: CLOUD.sun,
+        uLit: { value: new THREE.Color(0xfff0e0).multiplyScalar(num('cloudb', 2.6)) },
+        uShade: { value: new THREE.Color(0x8d94a6).multiplyScalar(num('cloudb', 2.6) * 0.5) },
+      },
+      vertexShader: 'varying vec3 vW; void main(){ vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
+      fragmentShader: CLOUD_GLSL + `
+        uniform vec3 uLit, uShade;
+        varying vec3 vW;
+        void main(){
+          vec3 d = normalize(vW - cameraPosition);
+          if (d.y < 0.015) discard;
+          vec2 xz = cameraPosition.xz + d.xz * ((CLOUD_H - cameraPosition.y) / d.y);
+          float c = cloudAt(xz);
+          float behind = cloudAt(xz + uSunW.xz * 350.0);     // cloud between this point and the sun: shaded side
+          vec3 col = mix(uLit * (1.0 + 0.5 * pow(max(dot(d, uSunW), 0.0), 6.0)), uShade, 0.6 * behind);
+          gl_FragColor = vec4(col, c * 0.95 * smoothstep(0.015, 0.12, d.y));
+        }`,
+      side: THREE.BackSide, transparent: true, depthWrite: false,
+    });
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(9000, 48, 24), cloudMat);
+    dome.position.copy(frameAt(sShip).P);
+    dome.renderOrder = -1;
+    dome.frustumCulled = false;
+    scene.add(dome);
+  }
 
   const sun = new THREE.DirectionalLight(0xffd9b0, num('sun', 3.4));
   const focus = frameAt(sShip + 260).P;
@@ -465,18 +734,26 @@ function buildWorld(SEED) {
   scene.add(new THREE.HemisphereLight(new THREE.Color(Q.get('hsky') ?? '#c4b2a6'), 0xa8552f, num('hemi', 1.35)));
 
   // ---------------------------------------------- boulders + pebbles (instanced)
-  function rockGeo(seedOff) {
-    let g = new THREE.IcosahedronGeometry(1, 3);
+  // boulder shapes: 'fractured' (broken chunks), 'slab' (tabular blocks fallen from the rock
+  // beds) and 'round' (stones rolled smooth by floods)
+  function rockGeo(seedOff, kind = 'fractured') {
+    let g = new THREE.IcosahedronGeometry(1, kind === 'round' ? 2 : 3);
     g.deleteAttribute('normal'); g.deleteAttribute('uv');
     g = mergeVertices(g);
     const p = g.attributes.position, v = new THREE.Vector3();
     const cuts = [];
-    for (let k = 0; k < 9; k++) cuts.push([new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize(), 0.62 + rand() * 0.3]);
+    const nCuts = kind === 'slab' ? 14 : kind === 'round' ? 0 : 9;
+    for (let k = 0; k < nCuts; k++) {
+      cuts.push([new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize(), (kind === 'slab' ? 0.5 : 0.62) + rand() * (kind === 'slab' ? 0.2 : 0.3)]);
+    }
+    const rough = kind === 'fractured' ? 0.35 : kind === 'slab' ? 0.16 : 0.12;
     for (let i = 0; i < p.count; i++) {
       v.fromBufferAttribute(p, i);
-      const d = 1 + 0.35 * fbm3(v.x * 1.3 + seedOff, v.y * 1.3, v.z * 1.3, 3) + 0.08 * fbm3(v.x * 5, v.y * 5 + seedOff, v.z * 5, 2);
+      const d = 1 + rough * fbm3(v.x * 1.3 + seedOff, v.y * 1.3, v.z * 1.3, 3) + (kind === 'round' ? 0.02 : 0.08) * fbm3(v.x * 5, v.y * 5 + seedOff, v.z * 5, 2);
       v.multiplyScalar(d);
       for (const [n, off] of cuts) { const e = v.dot(n) - off; if (e > 0) v.addScaledVector(n, -e); } // fractured faces
+      if (kind === 'slab') { v.y *= 0.5; v.x *= 1.25; }
+      else if (kind === 'round') v.y *= 0.72;
       v.y = Math.max(v.y, -0.55) * (v.y > 0 ? 0.8 : 1); // flatter base
       p.setXYZ(i, v.x, v.y, v.z);
     }
@@ -484,54 +761,83 @@ function buildWorld(SEED) {
     return g;
   }
   const dummy = new THREE.Object3D();
-  const scatter = [];   // [instanced mesh, [[s, lateral, y, size], ...]] for the light bake
-  for (let vI = 0; vI < 3; vI++) {
+  const scatter = [];   // [instanced mesh, [[s, lateral, y, size], ...], contact shadow?] for the light bake
+  const wl = (s) => sideParams(s, -1).w, wr = (s) => sideParams(s, 1).w;
+  const BOULDERS = [
+    ['fractured', 150, 0.6], ['fractured', 150, 0.6], ['slab', 130, 0.85], ['slab', 130, 0.85], ['round', 220, -1],
+  ];
+  BOULDERS.forEach(([kind, PER, talusShare], vI) => {
     const place = [];
-    const PER = 160;
-    const im = new THREE.InstancedMesh(rockGeo(vI * 41.7), rockMat, PER);
+    const im = new THREE.InstancedMesh(rockGeo(vI * 41.7, kind), rockMat, PER);
     im.castShadow = im.receiveShadow = true;
     let n = 0, guard = 0;
     while (n < PER && guard++ < 5000) {
       const s = sShip - 30 + rand() * 950;
-      const side = rand() < 0.5 ? -1 : 1;
-      const p = sideParams(s, side);
-      const onTalus = rand() < 0.65;
-      const xAbs = onTalus ? p.w + rand() * p.talusW * 0.85 : rand() * (p.w - 2);
-      if (!onTalus && xAbs < 9 && s < sShip + 420) continue;  // keep the racing line clear near the camera
-      const size = onTalus ? 1 + Math.pow(rand(), 2) * 4.5 : 0.5 + Math.pow(rand(), 3) * 2.8;
+      let lat, size, onTalus = false;
+      if (kind === 'round') {   // river stones: in the wash
+        lat = washC(s, wl(s), wr(s)) + (rand() - 0.5) * washW(s) * 0.9;
+        size = 0.3 + Math.pow(rand(), 2) * 1.0;
+      } else {
+        const side = rand() < 0.5 ? -1 : 1;
+        const p = sideParams(s, side);
+        onTalus = rand() < talusShare;
+        lat = side * (onTalus ? p.w + rand() * p.talusW * 0.85 : rand() * (p.w - 2));
+        size = onTalus ? 1 + Math.pow(rand(), 2) * 4.5 : 0.5 + Math.pow(rand(), 3) * 2.8;
+      }
+      if (!onTalus && Math.abs(lat) < 9 && s < sShip + 420) continue;  // keep the racing line clear near the camera
       const { P, R } = frameAt(s);
-      dummy.position.copy(P).addScaledVector(R, side * xAbs);
-      dummy.position.y = groundAt(s, side * xAbs) + size * 0.25;
+      dummy.position.copy(P).addScaledVector(R, lat);
+      dummy.position.y = groundAt(s, lat) + size * (kind === 'round' ? 0.18 : 0.25);
       dummy.rotation.set(rand() * 0.6, rand() * 6.28, rand() * 0.6);
       dummy.scale.set(size * (0.8 + rand() * 0.5), size * (0.6 + rand() * 0.4), size * (0.8 + rand() * 0.5));
       dummy.updateMatrix();
       im.setMatrixAt(n++, dummy.matrix);
-      place.push([s, side * xAbs, dummy.position.y, size]);
+      place.push([s, lat, dummy.position.y, size, onTalus]);
     }
     im.count = n;
     scene.add(im);
     scatter.push([im, place, true]);
-  }
-  {
+  });
+  { // pebbles and gravel: about half of them in the wash
     const im = new THREE.InstancedMesh(rockGeo(311.3), rockMat, 1400);
     im.receiveShadow = true;
     const place = [];
     for (let n = 0; n < 1400; n++) {
       const s = sShip - 25 + Math.pow(rand(), 1.3) * 520;
-      const side = rand() < 0.5 ? -1 : 1;
-      const p = sideParams(s, side);
-      const xAbs = rand() * (p.w + p.talusW * 0.3);
+      let lat;
+      if (rand() < 0.55) lat = washC(s, wl(s), wr(s)) + (rand() - 0.5) * washW(s) * 1.2;
+      else { const side = rand() < 0.5 ? -1 : 1, p = sideParams(s, side); lat = side * rand() * (p.w + p.talusW * 0.3); }
       const size = 0.1 + Math.pow(rand(), 2.5) * 0.5;
       const { P, R } = frameAt(s);
-      dummy.position.copy(P).addScaledVector(R, side * xAbs);
-      dummy.position.y = groundAt(s, side * xAbs) + size * 0.15;
+      dummy.position.copy(P).addScaledVector(R, lat);
+      dummy.position.y = groundAt(s, lat) + size * 0.15;
       dummy.rotation.set(rand() * 3, rand() * 6.28, rand() * 3);
       dummy.scale.set(size, size * (0.5 + rand() * 0.4), size * (0.8 + rand() * 0.4));
       dummy.updateMatrix(); im.setMatrixAt(n, dummy.matrix);
-      place.push([s, side * xAbs, dummy.position.y, size]);
+      place.push([s, lat, dummy.position.y, size, false]);
     }
     scene.add(im);
     scatter.push([im, place, false]);
+  }
+  { // sand drifts: wind piles sand against the bigger boulders on the floor, with a tail downwind
+    for (const [, place] of scatter.slice(0, BOULDERS.length - 1)) {
+      for (const [s, lat, , size, onTalus] of place) {
+        if (onTalus || size < 0.9) continue;
+        const reach = 2.8 * size;
+        for (let i = Math.max(0, Math.floor((s - reach) / STEP)); i <= Math.min(S - 1, Math.ceil((s + reach) / STEP)); i++) {
+          const { P, R } = frames[i], ds = i * STEP - s;
+          for (let j = 0; j < V; j++) {
+            if (regJ[j] !== 0) continue;
+            const o = (i * V + j) * 3;
+            const l = (pos[o] - P.x) * R.x + (pos[o + 2] - P.z) * R.z;
+            const dn = Math.hypot(ds / (ds > 0 ? 2.6 * size : 1.3 * size), (l - lat) / (1.3 * size));
+            if (dn < 1) pos[o + 1] += 0.28 * size * (1 - smooth(0.35, 1, dn)) * (1 - surf[(i * V + j) * 2]);
+          }
+        }
+      }
+    }
+    canyonGeo.attributes.position.needsUpdate = true;
+    canyonGeo.computeVertexNormals();
   }
 
   // ---------------------------------------------- natural arch set piece
@@ -572,6 +878,7 @@ function buildWorld(SEED) {
     const ag = new THREE.BufferGeometry();
     ag.setAttribute('position', new THREE.BufferAttribute(ap, 3));
     ag.setIndex(ai); ag.computeVertexNormals();
+    ag.setAttribute('aSurf', new THREE.BufferAttribute(new Float32Array((NT + 1) * NR * 2), 2));
     const arch = new THREE.Mesh(ag, rockMat);
     arch.castShadow = arch.receiveShadow = true;
     scene.add(arch);
@@ -587,6 +894,7 @@ function buildWorld(SEED) {
   //    that fills a canyon's shadows).
   // The results go in a per-vertex attribute (per instance for boulders), read by the shader.
   const bakeT0 = performance.now();
+  let canyonBake = null, plantCount = 0;
   if (BAKE) {
     const PI = Math.PI, H = PI / 2;
     const vf = (a1, a2, phi) => {   // 2D view factor of the directions a1..a2 for a surface facing phi
@@ -599,7 +907,7 @@ function buildWorld(SEED) {
     };
     const RMIN = 3;            // ignore occluders closer than this: small wiggles are the crevice term's job
     const nrm = canyonGeo.attributes.normal.array;
-    const bake = new Float32Array(S * V * 2);
+    const bake = canyonBake = new Float32Array(S * V * 2);
     const LX = new Float32Array(S * V);                 // lateral offset of every vertex (for contact shadows)
     const X = new Float32Array(V), Y = new Float32Array(V), NX = new Float32Array(V), NY = new Float32Array(V);
     const SR = new Float32Array(V), SL = new Float32Array(V), EM = new Float32Array(V), DL = new Float32Array(V);
@@ -731,6 +1039,92 @@ function buildWorld(SEED) {
     rockMat.userData.bounce.value.copy(sun.color).multiplyScalar(sun.intensity * BOUNCE_K).multiply(new THREE.Color(0.5, 0.24, 0.11));
   }
   const bakeMs = Math.round(performance.now() - bakeT0);
+
+  // ---------------------------------------------- plants: scrub on the floor, rubble and ledges; junipers on ledges and the rim
+  // Placed on flat spots of the actual canyon mesh, so they always sit on the rock.
+  {
+    const sRGB = (hex) => new THREE.Color().setStyle(hex, THREE.SRGBColorSpace);
+    const blob = (r, x, y, z, sx, sy, sz, col, detail) => {
+      const g = new THREE.IcosahedronGeometry(r, detail);
+      g.scale(sx, sy, sz); g.rotateY(rand() * 6.28); g.translate(x, y, z);
+      const c = new Float32Array(g.attributes.position.count * 3);
+      for (let i = 0; i < c.length; i += 3) { c[i] = col.r; c[i + 1] = col.g; c[i + 2] = col.b; }
+      g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+      g.deleteAttribute('uv');
+      return g;
+    };
+    const shrubGeo = () => {
+      const parts = [], n = 5 + Math.floor(rand() * 3);
+      for (let k = 0; k < n; k++) {
+        const a = rand() * 6.28, r = Math.sqrt(rand()) * 0.45;
+        const col = sRGB(['#9aa083', '#a89f7c', '#8b9472', '#b3a47e'][k % 4]);   // sage, saltbush, dry grass
+        parts.push(blob(0.22 + rand() * 0.2, Math.cos(a) * r, 0.18 + rand() * 0.35, Math.sin(a) * r, 1, 0.8 + rand() * 0.4, 1, col, 0));
+      }
+      return mergeGeometries(parts);
+    };
+    const treeGeo = () => {
+      const trunk = new THREE.CylinderGeometry(0.06, 0.14, 1.4, 6, 1).toNonIndexed();
+      trunk.rotateZ((rand() - 0.5) * 0.4); trunk.translate(0, 0.7, 0);
+      const tc = sRGB('#5a4636'), c = new Float32Array(trunk.attributes.position.count * 3);
+      for (let i = 0; i < c.length; i += 3) { c[i] = tc.r; c[i + 1] = tc.g; c[i + 2] = tc.b; }
+      trunk.setAttribute('color', new THREE.BufferAttribute(c, 3)); trunk.deleteAttribute('uv');
+      const parts = [trunk];
+      for (let k = 0; k < 8; k++) {
+        const a = rand() * 6.28, r = Math.sqrt(rand()) * 0.55, y = 1.0 + rand() * 1.2;
+        parts.push(blob(0.32 + rand() * 0.28 * (1.4 - (y - 1) / 1.2), Math.cos(a) * r, y, Math.sin(a) * r, 1, 0.85, 1, sRGB(k % 3 ? '#56664a' : '#66734f'), 1));
+      }
+      return mergeGeometries(parts);
+    };
+    // candidate spots: flat vertices near the part of the canyon the camera can see
+    const nrmA = canyonGeo.attributes.normal.array;
+    const spots = { ground: [], high: [], tree: [] };   // shrubs on the floor/rubble, shrubs on ledges/rim, trees
+    const iA = Math.max(1, Math.floor((sShip - 150) / STEP)), iB = Math.min(S - 2, Math.ceil((sShip + 1000) / STEP));
+    const plat0 = regJ.indexOf(3);
+    for (let i = iA; i <= iB; i++) {
+      const { P, R } = frames[i];
+      for (let j = 1; j < V - 1; j++) {
+        const v = i * V + j, o = v * 3;
+        if (nrmA[o + 1] < 0.8) continue;
+        const reg = regJ[j];
+        const lat = (pos[o] - P.x) * R.x + (pos[o + 2] - P.z) * R.z;
+        let pS = 0, pT = 0;
+        if (reg === 0) {
+          if (surf[v * 2] > 0.25) continue;                                        // not in the wash
+          if (Math.abs(lat) < 10 && i * STEP > sShip - 60 && i * STEP < sShip + 420) continue;   // racing line
+          pS = 0.08;
+        } else if (reg === 1) pS = 0.12;
+        else if (reg === 2) { pS = 0.06; pT = 0.02; }                              // ledges and benches
+        else if (Math.abs(j - plat0) < 4 || Math.abs(j - (V - 1 - plat0)) < 4) { pS = 0.05; pT = 0.06; }  // the rim
+        const r = rand();
+        if (r < pT) spots.tree.push(v); else if (r < pT + pS) (reg < 2 ? spots.ground : spots.high).push(v);
+      }
+    }
+    const plantMat = makePlantMaterial();
+    const plant = (geo, list, max, sMin, sMax, tint) => {
+      for (let k = list.length - 1; k > 0; k--) { const r = Math.floor(rand() * (k + 1)); [list[k], list[r]] = [list[r], list[k]]; }
+      list = list.slice(0, max);
+      const im = new THREE.InstancedMesh(geo, plantMat, Math.max(1, list.length));
+      im.castShadow = im.receiveShadow = true;
+      const ib = new Float32Array(list.length * 2), col = new THREE.Color();
+      list.forEach((v, k) => {
+        const o = v * 3, sc = sMin + rand() * (sMax - sMin);
+        dummy.position.set(pos[o], pos[o + 1] - 0.08 * sc, pos[o + 2]);
+        dummy.rotation.set((rand() - 0.5) * 0.15, rand() * 6.28, (rand() - 0.5) * 0.15);
+        dummy.scale.set(sc, sc * (0.85 + rand() * 0.3), sc);
+        dummy.updateMatrix(); im.setMatrixAt(k, dummy.matrix);
+        im.setColorAt(k, col.setHSL(tint[0] + (rand() - 0.5) * 0.05, tint[1], tint[2] + (rand() - 0.5) * 0.25));
+        if (canyonBake) { ib[k * 2] = canyonBake[v * 2]; ib[k * 2 + 1] = canyonBake[v * 2 + 1]; }
+      });
+      im.count = list.length;
+      if (canyonBake) im.geometry.setAttribute('aBake', new THREE.InstancedBufferAttribute(ib, 2));
+      scene.add(im);
+      return list.length;
+    };
+    plantCount = plant(shrubGeo(), spots.ground, 800, 0.8, 1.8, [0.15, 0.2, 0.9])
+      + plant(shrubGeo(), spots.high, 600, 0.8, 1.8, [0.12, 0.25, 0.92])
+      + plant(treeGeo(), spots.tree, 160, 1.1, 2.4, [0.25, 0.1, 0.9]);
+    plantMat.userData.bounce.value.copy(rockMat.userData.bounce.value);
+  }
 
   // ---------------------------------------------- race gates
   const gateMat = new THREE.MeshStandardMaterial({ color: 0x0a1418, emissive: new THREE.Color(0x46e6ff), emissiveIntensity: 7, roughness: 0.4 });
@@ -883,7 +1277,11 @@ function buildWorld(SEED) {
 
   // ---------------------------------------------- post-processing
   const composer = new EffectComposer(renderer);
+  // the atmosphere pass needs the scene's depth: both of the composer's buffers carry one
+  for (const rt of [composer.renderTarget1, composer.renderTarget2]) rt.depthTexture = new THREE.DepthTexture(rt.width, rt.height);
   composer.addPass(new RenderPass(scene, camera));
+  const atmos = new AtmospherePass(camera, sun, sunDir);
+  composer.addPass(atmos);
   const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), num('bloom', 0.5), 0.55, num('thresh', 2.4));
   composer.addPass(bloom);
   const blur = new ShaderPass({   // radial speed blur, centred on the vanishing point of the track ahead
@@ -902,7 +1300,7 @@ function buildWorld(SEED) {
   composer.addPass(new OutputPass());
 
   const sunU = new THREE.Vector3().crossVectors(sunDir, UP).normalize(), sunV = new THREE.Vector3().crossVectors(sunU, sunDir);
-  return { seed: SEED, scene, camera, composer, bloom, blur, vanish, sun, sunBase: sun.position.clone(), sunU, sunV, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V, bakeMs } };
+  return { seed: SEED, scene, camera, composer, atmos, bloom, blur, vanish, sun, sunBase: sun.position.clone(), sunU, sunV, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V, bakeMs, plants: plantCount } };
 }
 
 // ================================================================ layout, render, camera controls, regenerate
@@ -930,6 +1328,7 @@ function renderWorld() {
   accRestore();
   camera.updateMatrixWorld();
   aimBlur();
+  world.atmos.material.uniforms.uFrame.value = 0;
   composer.render();
   renders++;
   acc.k = ACC_N > 0 ? 0 : -1;               // this view can now be refined
@@ -990,6 +1389,7 @@ function accFrame() {
     sun.position.copy(sunBase); renderer.shadowMap.needsUpdate = true; acc.sunMoved = false;
   }
   aimBlur();
+  world.atmos.material.uniforms.uFrame.value = k;   // light-shaft samples move each frame, so averaging smooths them
   composer.renderToScreen = false;
   composer.render();
   const dst = k % 2 ? acc.b : acc.a, prev = k % 2 ? acc.a : acc.b;
