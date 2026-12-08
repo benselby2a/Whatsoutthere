@@ -34,8 +34,12 @@ slides the camera in toward the ship, and panning stops at the rock surface. Pan
 within about 150 m of the ship, enough to rise over the rim and look out across the land
 beyond, and the camera can tilt up to about 40° above level (up at the rim, or into the sun). Frames are drawn only while the camera moves. The
 resolution never changes mid-drag, and the camera's easing follows real time, so motion keeps
-an even pace when frames are slow. Shadows are drawn once per canyon, since nothing in the
-scene moves. Add `?stats` to the URL to see how long moving frames take on your device.
+an even pace when frames are slow. While the camera moves, each frame is shifted by a fraction
+of a pixel and blended with the frames before it (temporal anti-aliasing), so edges and fine
+detail don't crawl or flicker. Shadows come from two maps: a wide one for the whole canyon,
+drawn once, and a sharp one covering about 80 m around where the camera looks, redrawn only
+when the camera has moved a few metres. The canyon is split into 100 m pieces, so pieces out
+of view (or outside the sharp shadow map) are skipped. Add `?stats` to the URL to see how long moving frames take on your device.
 
 When the camera stops, the picture refines over about half a second: 32 more frames are
 drawn and averaged, each shifted by a fraction of a pixel (smooth edges) and lit from a
@@ -53,6 +57,9 @@ screen drops straight back to single frames.
    soft rock beds (hard beds stand out as cliff bands, soft beds wear back and undercut the
    hard bed above, at the same heights on both walls), vertical joints that split the walls
    into blocks 6–20 m wide with cracks between them, then noise for bulges and fluting.
+   Alcoves (big rounded recesses sitting on a ledge) and rockfalls (a paler, freshly broken
+   scar set back into the wall, with the fallen blocks heaped on the slope below, the biggest
+   rolled furthest) are cut in along the canyon.
 3. **Floor**: a winding dry wash (a flood channel about a metre deep) with pale dried
    mud, gravel and rounded river stones in it, and sand drifts piled against the bigger
    boulders with a tail downwind. Close up, the ground gets about 8,000 small 3D rock chips
@@ -61,7 +68,8 @@ screen drops straight back to single frames.
    wind ripples and blotchy colour on the bare sand.
 4. **Rock shading**: one shader with colour bands by height, so rock layers line up across
    both walls; soft beds darker and shalier; dark, slightly glossy desert-varnish streaks
-   hanging down from the rim and each ledge, each running a different length; sand on flats.
+   hanging down from the rim and each ledge, each running a different length; patches of
+   honeycomb weathering (shallow pits with thin ridges) low on the walls; sand on flats.
    Close to the camera it adds cracks (joints on walls, mud polygons in the wash) and
    grain. The noise behind it is computed once at start-up into a small tiling 3D texture
    (64³), so each pixel does a few texture lookups instead of working noise out every
@@ -75,19 +83,25 @@ screen drops straight back to single frames.
    beds, flood-rounded stones) and pebbles, placed from the seed, drawn as instanced meshes.
 7. **Plants**: desert scrub on the floor, rubble slopes and ledges, and junipers on ledges
    and the rim, placed on flat spots of the actual canyon mesh.
-8. **The land beyond**: a plateau stretching to the horizon with flat-topped mesas in two
+8. **Dust**: fine motes hanging in the air (they glow only where sunlight reaches them, most
+   when looking toward the sun), a dust devil out on the floor ahead, and a billowing wake of
+   dust behind the ship. Each dust point checks the sun's shadow map.
+9. **The ship**: built from simple shapes, with painted panel seams, an orange racing
+   stripe, dust on its underside, navigation lights, vents, an antenna, and heat shimmer
+   rippling the picture behind the engines.
+10. **The land beyond**: a plateau stretching to the horizon with flat-topped mesas in two
    tiers and taller buttes, fitted to the canyon's own rim, plus rock faces closing off the
    two ends of the canyon.
-9. **Set pieces**: a natural arch and race gates at fixed distances ahead of the ship.
-10. **Sky and light**: a simulated sky, a cloud layer, and a sun placed to light the outer
+11. **Set pieces**: a natural arch and race gates at fixed distances ahead of the ship.
+12. **Sky and light**: a simulated sky, a cloud layer, and a sun placed to light the outer
    wall of the bend. The clouds cast matching shadows on the rock (both come from the same
    function). The ship's reflections use the same generated sky.
-11. **Atmosphere** (post-processing, from each pixel's depth): haze that turns from warm
+13. **Atmosphere** (post-processing, from each pixel's depth): haze that turns from warm
    dust to pale blue-grey with distance, extra dust pooled low in the canyon, and light
    shafts: each view ray is checked against the sun's shadow map, so the dust glows where
    sunlight crosses it and stays dark in shade. The haze thins slowly enough that distant
    mesas show as pale silhouettes.
-12. **Lens and film**: lens flare when the camera is in sunlight facing the sun, bloom on
+14. **Lens and film**: lens flare when the camera is in sunlight facing the sun, bloom on
    the bright parts, a radial speed blur, AgX tone mapping (a filmic curve with soft
    highlights), a gentle colour grade (cool shadows, warm highlights), darker corners and
    fine film grain.
@@ -119,6 +133,10 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `cloudb` | cloud brightness | 2.6 |
 | `far` | `0` hides the land beyond the rim | on |
 | `stones` | number of small 3D rock chips around the ship | 8000 |
+| `dust` | `0` turns off the floating dust, dust devil and ship's dust wake | on |
+| `heat` | `0` turns off the heat shimmer behind the engines | on |
+| `nearshadow` | half-size of the sharp shadow map around the camera, metres (0 = off) | 40 |
+| `taa` | `0` turns off smoothing while the camera moves | on |
 | `dof` | lens size for depth of field when still, metres (0 = off) | 0.05 |
 | `flare` | lens flare strength (0 = off) | 0.15 |
 | `vignette`, `grain`, `grade` | corner darkening / film grain / colour grade strength | 0.32, 0.035, 1 |
