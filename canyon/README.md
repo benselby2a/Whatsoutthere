@@ -1,0 +1,65 @@
+# Canyon Run — generated canyon demo
+
+A single rendered frame from a canyon racing game whose world is **generated from a
+seed** instead of modelled by hand. The canyon, rock colours, boulders, arch, sky and
+lighting are all built in the browser when the page loads: there are no texture or
+model files.
+
+![Example frame](preview.jpg)
+
+It's a still frame, not a playable game yet: the HUD numbers (time, gates, speed) are
+placeholders.
+
+## Run it
+
+Open `canyon/index.html` from any static web server (it's plain HTML + ES modules, no
+build step). On GitHub Pages it lives at `/canyon/` next to the main app.
+
+- **New canyon** button (or the **N** key) generates a fresh canyon from a random seed.
+- The seed is kept in the URL as `#seed-5eed142`, so a canyon can be shared or revisited.
+- `?seed=0x5EED142` also works.
+
+## How the frame is made
+
+1. **Racing line** — a smooth curve built from a few seeded sine waves.
+2. **Canyon walls** — every 2 m along the curve a cross-section is computed (floor,
+   rubble slope, cliff bands with ledges, rim, plateau) and the slices are stitched into
+   one mesh, then roughened with noise (bulges, vertical fluting, layer grooves).
+3. **Rock shading** — one shader: colour bands by height, so rock layers line up across
+   both walls and ledges sit at layer changes; dark streaks on steep faces; sand on flats.
+4. **Scatter** — boulders (noisy spheres sliced by random planes) and pebbles, placed
+   from the seed and drawn as instanced meshes.
+5. **Set pieces** — a natural arch and race gates at fixed distances ahead of the ship.
+6. **Sky and light** — a simulated sky, fog, and a sun placed to light the outer wall of
+   the bend. The ship's reflections use the same generated sky.
+7. **Post-processing** — bloom on the bright parts and a radial speed blur.
+
+The camera position is chosen automatically by searching the path for a good bend.
+
+## Tuning parameters
+
+Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
+
+| Param | Meaning | Default |
+|---|---|---|
+| `seed` | world seed | `0x5EED142` |
+| `elev`, `az` | sun elevation / angle from behind the camera (degrees) | 46, 50 |
+| `exp` | exposure | 0.62 |
+| `fov` | camera field of view | 62 (84 in portrait) |
+| `bloom`, `thresh` | glow strength / brightness threshold | 0.5, 2.4 |
+| `blur` | radial speed blur | 0.045 |
+| `bump` | rock surface detail strength | 1.1 |
+| `turb`, `ray` | sky haze / blueness | 3.2, 2.4 |
+| `fogd` | fog density | 0.0011 |
+| `dpr` | render resolution multiplier | device, capped at 2 |
+
+## Screenshots
+
+`node canyon/tools/render.cjs out.png "seed=0x2C0FFEE" 2` renders the page with headless
+Chromium (needs Node and Playwright).
+
+## Files
+
+- `index.html` — page, HUD and styles
+- `scene.js` — the generator and renderer
+- `vendor/three/` — [three.js](https://threejs.org) r170 (MIT licence, see `vendor/three/LICENSE`)

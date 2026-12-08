@@ -1,0 +1,688 @@
+// Canyon Run — one rendered frame of a canyon that is generated entirely from a seed.
+// Path, canyon mesh, rock colours, boulders, arch, sky and lighting are all built at load
+// time from maths + noise: no texture or model files are used.
+//
+// Seed:   #seed-5eed142 in the URL (or ?seed=0x5EED142), or press "New canyon" / N.
+// Tuning: optional query params — elev, az, exp, fov, bloom, thresh, blur, bump, turb, ray,
+//         hemi, sun, fogd, fog, ship, arch, lat, hover, bank, camback, camh, camlat,
+//         camroll, lookahead, looky, dpr.
+import * as THREE from 'three';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const Q = new URLSearchParams(location.search);
+const num = (k, d) => (Q.has(k) ? parseFloat(Q.get(k)) : d);
+const DEFAULT_SEED = 0x5EED142;
+const DPR = Q.has('dpr') ? num('dpr', 1) : Math.min(window.devicePixelRatio || 1, 2);
+const UP = new THREE.Vector3(0, 1, 0);
+const perlin = new ImprovedNoise();
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const fmtSeed = (s) => s.toString(16).toUpperCase().padStart(7, '0').replace(/^(.{4})/, '$1-');
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------------------------------------------------------------- procedural rock shading (GLSL)
+const ROCK_GLSL = /* glsl */`
+varying vec3 vWPos;
+varying vec3 vWNorm;
+uniform float uBump;
+float hash13(vec3 p){ p = fract(p*0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+float vnoise(vec3 x){
+  vec3 i = floor(x); vec3 f = fract(x); vec3 u = f*f*(3.0-2.0*f);
+  float a=hash13(i), b=hash13(i+vec3(1,0,0)), c=hash13(i+vec3(0,1,0)), d=hash13(i+vec3(1,1,0));
+  float e=hash13(i+vec3(0,0,1)), g=hash13(i+vec3(1,0,1)), h=hash13(i+vec3(0,1,1)), k=hash13(i+vec3(1,1,1));
+  return mix(mix(mix(a,b,u.x),mix(c,d,u.x),u.y), mix(mix(e,g,u.x),mix(h,k,u.x),u.y), u.z);
+}
+float fbm(vec3 p){ float s=0.0, a=0.5; for(int i=0;i<5;i++){ s+=a*vnoise(p); p=p*2.02+vec3(1.7,9.2,3.1); a*=0.5; } return s; }
+vec3 toLin(vec3 c){ return pow(c, vec3(2.2)); }
+vec3 rockColor(vec3 p, vec3 n){
+  float warp = (fbm(p*0.01)-0.5)*8.0 + (vnoise(p*0.07)-0.5)*2.0;
+  float h = p.y + warp;
+  vec3 c = vec3(0.46,0.34,0.34);                                   // purple-grey shale
+  c = mix(c, vec3(0.64,0.31,0.19), smoothstep(14.5,17.0,h));      // rust
+  c = mix(c, vec3(0.53,0.24,0.15), smoothstep(36.5,39.0,h));      // deep red
+  c = mix(c, vec3(0.76,0.42,0.23), smoothstep(62.5,65.0,h));      // orange
+  c = mix(c, vec3(0.90,0.78,0.60), smoothstep(88.5,91.0,h));      // cream sandstone
+  c = mix(c, vec3(0.72,0.64,0.54), smoothstep(110.5,113.0,h));    // buff cap rock
+  float bed = 0.5+0.5*sin(h*2.3), bed2 = 0.5+0.5*sin(h*0.61+2.0);
+  c *= 0.84 + 0.10*bed + 0.10*bed2;
+  c *= 0.80 + 0.40*fbm(p*vec3(0.04,0.12,0.04));
+  float steep = 1.0 - smoothstep(0.35, 0.75, abs(n.y));
+  float streak = fbm(vec3(p.x*0.09, p.y*0.006, p.z*0.09));
+  c *= mix(1.0, 0.55, smoothstep(0.50, 0.70, streak) * steep);  // desert varnish
+  float flat_ = smoothstep(0.70, 0.9, n.y);
+  vec3 sand = vec3(0.86,0.63,0.44) * (0.86 + 0.28*vnoise(p*0.6));
+  c = mix(c, sand, flat_ * (0.55 + 0.45*smoothstep(0.4,0.6,fbm(p*0.05))));
+  return toLin(c);
+}
+`;
+function makeRockMaterial() {
+  const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.93, metalness: 0 });
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uBump = { value: num('bump', 1.1) };
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWNorm;')
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        vec4 wp_ = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          wp_ = instanceMatrix * wp_;
+        #endif
+        vWPos = (modelMatrix * wp_).xyz;
+        vWNorm = inverseTransformDirection(transformedNormal, viewMatrix);`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + ROCK_GLSL)
+      .replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb = rockColor(vWPos, normalize(vWNorm));')
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        {
+          float fade = 1.0 - smoothstep(60.0, 450.0, length(vViewPosition));
+          if (fade > 0.0) {
+            vec3 Pw = vWPos;
+            float fl = smoothstep(0.82, 0.96, normalize(vWNorm).y);
+            float hb = fbm(Pw*0.35)*0.7*(1.0-0.7*fl) + fbm(Pw*vec3(0.1,0.8,0.1))*1.1*(1.0-fl)
+                     + fl * 0.16 * sin(dot(Pw.xz, vec2(0.83,0.55))*2.4 + fbm(Pw*0.07)*7.0);
+            vec3 sp = -vViewPosition;
+            vec3 dpdx = dFdx(sp), dpdy = dFdy(sp);
+            float dhx = dFdx(hb), dhy = dFdy(hb);
+            vec3 r1 = cross(dpdy, normal), r2 = cross(normal, dpdx);
+            float det = dot(dpdx, r1);
+            vec3 grad = sign(det) * (dhx*r1 + dhy*r2);
+            normal = normalize(abs(det)*normal - grad * uBump * fade);
+          }
+        }`);
+  };
+  return m;
+}
+
+function softDot(size, stops) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'); const r = size / 2;
+  const gr = g.createRadialGradient(r, r, 0, r, r, r);
+  for (const [o, col] of stops) gr.addColorStop(o, col);
+  g.fillStyle = gr; g.fillRect(0, 0, size, size);
+  return new THREE.CanvasTexture(c);
+}
+
+// ---------------------------------------------------------------- renderer (created once)
+const overlay = document.getElementById('loading');
+const overlayMsg = document.getElementById('loadmsg');
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('gl'), antialias: true, preserveDrawingBuffer: true });
+} catch (e) {
+  overlayMsg.textContent = 'This browser could not start WebGL, so the canyon cannot be drawn here.';
+  throw e;
+}
+renderer.setPixelRatio(DPR);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = num('exp', 0.62);
+const pmrem = new THREE.PMREMGenerator(renderer);
+
+// ================================================================ build a whole world from a seed
+function buildWorld(SEED) {
+  const rand = mulberry32(SEED);
+  const OFF = [rand() * 900 + 0.31, rand() * 900 + 0.57, rand() * 900 + 0.73];
+  const noise3 = (x, y, z) => perlin.noise(x + OFF[0], y + OFF[1], z + OFF[2]);
+  const fbm3 = (x, y, z, oct = 4) => {
+    let a = 0.5, f = 1, s = 0;
+    for (let i = 0; i < oct; i++) { s += a * noise3(x * f, y * f, z * f); f *= 2.03; a *= 0.5; }
+    return s;
+  };
+  const n1 = (x, k) => perlin.noise(x + OFF[0], k * 3.17 + 0.5, 11.3);
+
+  // ---------------------------------------------- 1. the racing line
+  const ph = [rand() * 6.283, rand() * 6.283, rand() * 6.283];
+  const headingAt = (s) => 0.6 * Math.sin(s / 300 + ph[0]) + 0.32 * Math.sin(s / 160 + ph[1]) + 0.08 * Math.sin(s / 85 + ph[2]);
+  const LEN = 2600;
+  const pts = [];
+  {
+    let x = 0, z = 0;
+    for (let s = 0; s <= LEN; s += 10) {
+      pts.push(new THREE.Vector3(x, 0, z));
+      const h = headingAt(s + 5);
+      x += Math.sin(h) * 10; z -= Math.cos(h) * 10;
+    }
+  }
+  const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+  curve.arcLengthDivisions = 3000;
+  const L = curve.getLength();
+  function frameAt(s) {
+    const u = Math.min(1, Math.max(0, s / L));
+    const P = curve.getPointAt(u);
+    const T = curve.getTangentAt(u); T.y = 0; T.normalize();
+    const R = new THREE.Vector3(-T.z, 0, T.x);
+    return { P, T, R };
+  }
+
+  // ---------------------------------------------- 2. cross-section profile
+  const LEDGES = [16, 38, 64, 90, 112];
+  const RIM = 130, TALUS_H = 8;
+  function sideParams(s, side) {
+    const k = side > 0 ? 1 : 2;
+    return {
+      w: 22 + 13 * n1(s / 240, k),            // floor half-width
+      talusW: 9 + 6 * n1(s / 80, k + 10),     // rubble slope at the wall foot
+      lean: 0.05 + 0.05 * n1(s / 350, k + 20),
+      lw: LEDGES.map((_, i) => Math.max(0.5, 4.5 + 7 * n1(s / 170 + i * 3.1, k + 30 + i))),
+    };
+  }
+  function wallX(p, h) {
+    let x = p.w + p.talusW + p.lean * (h - TALUS_H);
+    for (let i = 0; i < LEDGES.length; i++) {
+      const Lh = LEDGES[i];
+      x += p.lw[i] * 0.6 * smooth(Lh - 0.4, Lh + 1.6, h) + p.lw[i] * 0.4 * smooth(Lh + 1.6, Lh + 7, h);
+    }
+    return x;
+  }
+  // fixed sample template so every station has the same vertex count
+  const FLOOR_F = [0.1, 0.22, 0.34, 0.46, 0.58, 0.7, 0.8, 0.9, 0.97];
+  const TALUS_F = [0.12, 0.26, 0.4, 0.55, 0.7, 0.85, 1.0];
+  let WALL_H = [];
+  for (let h = TALUS_H + 1.25; h < RIM; h += 1.25) WALL_H.push(h);
+  for (const Lh of LEDGES) for (const d of [-0.4, 0, 0.4, 0.8, 1.2, 1.6, 2.5, 4, 6]) WALL_H.push(Lh + d);
+  WALL_H.push(RIM);
+  WALL_H.sort((a, b) => a - b);
+  WALL_H = WALL_H.filter((h, i, a) => i === 0 || h - a[i - 1] > 0.2);
+  const PLAT_F = [0.015, 0.05, 0.1, 0.17, 0.26, 0.37, 0.5, 0.65, 0.82, 1.0];
+
+  function sideProfile(p) {   // [{x,h,region,t}] from the centre outward (x >= 0)
+    const out = [];
+    for (const f of FLOOR_F) out.push({ x: f * p.w, h: -0.6 + 0.9 * f * f, region: 0, t: f });
+    for (const f of TALUS_F) out.push({ x: p.w + f * p.talusW, h: 0.3 + (TALUS_H - 0.3) * Math.pow(f, 1.6), region: 1, t: f });
+    for (const h of WALL_H) out.push({ x: wallX(p, h), h, region: 2, t: h });
+    const xr = wallX(p, RIM);
+    for (const f of PLAT_F) out.push({ x: xr + 2 + Math.pow(f, 1.4) * 190, h: RIM + 0.8 * (1 - Math.exp(-f * 25)), region: 3, t: f });
+    return out;
+  }
+  const wallDisp = (x, y, z) => 7 * fbm3(x * 0.011, y * 0.018, z * 0.011, 4)
+    + 3.5 * fbm3(x * 0.05, y * 0.008, z * 0.05, 3)                     // vertical fluting
+    + 1.2 * fbm3(x * 0.14, y * 0.14, z * 0.14, 2)
+    + 0.7 * Math.sin(y * 1.1 + 2 * fbm3(x * 0.02, 0, z * 0.02, 1));   // soft-layer grooves
+  const floorDisp = (x, z) => 0.6 * fbm3(x * 0.02, 0, z * 0.02, 3) + 0.25 * fbm3(x * 0.09, 3, z * 0.09, 2);
+  const plateauDisp = (x, z) => 7 * fbm3(x * 0.006, 7, z * 0.006, 4) + 2 * fbm3(x * 0.03, 9, z * 0.03, 3);
+
+  // ---------------------------------------------- 3. extrude the canyon along the line
+  const STEP = 2;
+  const S = Math.floor(L / STEP) + 1;
+  const frames = [];
+  for (let i = 0; i < S; i++) frames.push(frameAt(i * STEP));
+  // smoothed signed curvature (+ = turning right) stops the inner side folding over itself
+  const hdg = frames.map((f) => Math.atan2(f.T.x, -f.T.z));
+  const kap = hdg.map((_, i) => {
+    const a = hdg[Math.max(0, i - 1)], b = hdg[Math.min(S - 1, i + 1)];
+    let d = b - a; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI;
+    return d / (STEP * 2);
+  });
+  const kapS = kap.map((_, i) => { let s = 0, n = 0; for (let j = -6; j <= 6; j++) { const k = i + j; if (k >= 0 && k < S) { s += kap[k]; n++; } } return s / n; });
+
+  const V = sideProfile(sideParams(0, 1)).length * 2 + 1;
+  const pos = new Float32Array(S * V * 3);
+  const pw = new THREE.Vector3();
+  for (let i = 0; i < S; i++) {
+    const { P, R } = frames[i];
+    const s = i * STEP;
+    const k = kapS[i];
+    const inner = Math.abs(k) > 1e-5 ? Math.sign(k) : 0;
+    const Rad = Math.abs(k) > 1e-5 ? 1 / Math.abs(k) : 1e9;
+    const sides = [-1, 1].map((side) => sideProfile(sideParams(s, side)));
+    let vi = i * V;
+    const put = (side, e) => {
+      let x = e.x;
+      if (side === inner) { const c = 0.7 * Rad; if (x > c) x = c + (x - c) * 0.15; }
+      pw.copy(P).addScaledVector(R, side * x); pw.y += e.h;
+      const X = pw.x, Y = pw.y, Z = pw.z;
+      if (e.region === 2 || e.region === 1) {
+        const ww = e.region === 2 ? 1 : 0.35 * e.t;
+        pw.addScaledVector(R, side * ww * wallDisp(X, Y, Z));
+        if (e.region === 1) pw.y += 0.8 * fbm3(X * 0.1, Y * 0.1, Z * 0.1, 2);
+      } else if (e.region === 0) {
+        pw.y += floorDisp(X, Z);
+      } else {
+        const lip = Math.min(1, e.t * 6);
+        pw.addScaledVector(R, side * (1 - lip) * wallDisp(X, Y, Z));
+        pw.y += lip * plateauDisp(X, Z);
+      }
+      pos[vi * 3] = pw.x; pos[vi * 3 + 1] = pw.y; pos[vi * 3 + 2] = pw.z; vi++;
+    };
+    for (let j = sides[0].length - 1; j >= 0; j--) put(-1, sides[0][j]);
+    put(1, { x: 0, h: -0.6, region: 0, t: 0 });
+    for (let j = 0; j < sides[1].length; j++) put(1, sides[1][j]);
+  }
+  const idx = new Uint32Array((S - 1) * (V - 1) * 6);
+  {
+    let n = 0;
+    for (let i = 0; i < S - 1; i++) for (let j = 0; j < V - 1; j++) {
+      const a = i * V + j, b = a + 1, c = a + V, d = c + 1;
+      idx[n++] = a; idx[n++] = b; idx[n++] = c;
+      idx[n++] = b; idx[n++] = d; idx[n++] = c;
+    }
+  }
+  const canyonGeo = new THREE.BufferGeometry();
+  canyonGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  canyonGeo.setIndex(new THREE.BufferAttribute(idx, 1));
+  canyonGeo.computeVertexNormals();
+
+  function groundAt(s, xLat) {   // approximate floor/talus height at a lateral offset
+    const side = xLat < 0 ? -1 : 1, x = Math.abs(xLat);
+    const p = sideParams(s, side);
+    const { P, R } = frameAt(s);
+    const X = P.x + R.x * xLat, Z = P.z + R.z * xLat;
+    if (x <= p.w) { const f = x / p.w; return -0.6 + 0.9 * f * f + floorDisp(X, Z); }
+    const f = Math.min(1, (x - p.w) / p.talusW);
+    return 0.3 + (TALUS_H - 0.3) * Math.pow(f, 1.6);
+  }
+
+  const rockMat = makeRockMaterial();
+  const scene = new THREE.Scene();
+
+  // ---------------------------------------------- pick the shot: a spot with a good bend ahead
+  let sShip = num('ship', NaN);
+  if (isNaN(sShip)) {
+    let best = -1;
+    for (let s = 200; s <= 1300; s += 10) {
+      const t = Math.abs(headingAt(s + 300) - headingAt(s + 40));
+      const calm = Math.abs(headingAt(s + 20) - headingAt(s - 20));
+      const score = Math.min(t, 0.9) - calm * 2;
+      if (score > best) { best = score; sShip = s; }
+    }
+  }
+  const turnSign = Math.sign(headingAt(sShip + 300) - headingAt(sShip + 40)) || 1; // + = right
+  const F0 = frameAt(sShip);
+
+  const canyon = new THREE.Mesh(canyonGeo, rockMat);
+  canyon.castShadow = canyon.receiveShadow = true;
+  scene.add(canyon);
+
+  // ---------------------------------------------- sun + sky
+  const elev = THREE.MathUtils.degToRad(num('elev', 46));
+  const az = THREE.MathUtils.degToRad(num('az', 50));
+  const sunSide = turnSign; // sun on the inside of the bend lights the outer wall we look at
+  const horiz = F0.T.clone().multiplyScalar(-Math.cos(az)).addScaledVector(F0.R, sunSide * Math.sin(az)).normalize();
+  const sunDir = horiz.multiplyScalar(Math.cos(elev)).addScaledVector(UP, Math.sin(elev)).normalize();
+
+  const skyUniforms = (sky) => {
+    const u = sky.material.uniforms;
+    u.turbidity.value = num('turb', 3.2); u.rayleigh.value = num('ray', 2.4);
+    u.mieCoefficient.value = 0.003; u.mieDirectionalG.value = 0.8;
+    u.sunPosition.value.copy(sunDir);
+  };
+  const sky = new Sky(); sky.scale.setScalar(20000); skyUniforms(sky); scene.add(sky);
+  const envScene = new THREE.Scene();
+  const sky2 = new Sky(); sky2.scale.setScalar(20000); skyUniforms(sky2); envScene.add(sky2);
+  const envRT = pmrem.fromScene(envScene);
+  const envTex = envRT.texture;
+  sky2.geometry.dispose(); sky2.material.dispose();
+
+  scene.fog = new THREE.FogExp2(new THREE.Color(Q.get('fog') ?? '#c9a98d'), num('fogd', 0.0011));
+
+  const sun = new THREE.DirectionalLight(0xffd9b0, num('sun', 3.4));
+  const focus = frameAt(sShip + 260).P;
+  sun.position.copy(focus).addScaledVector(sunDir, 1500);
+  sun.target.position.copy(focus);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(4096, 4096);
+  Object.assign(sun.shadow.camera, { left: -650, right: 650, top: 650, bottom: -650, near: 10, far: 3500 });
+  sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.6;
+  scene.add(sun, sun.target);
+  scene.add(new THREE.HemisphereLight(new THREE.Color(Q.get('hsky') ?? '#c4b2a6'), 0xa8552f, num('hemi', 1.35)));
+
+  // ---------------------------------------------- boulders + pebbles (instanced)
+  function rockGeo(seedOff) {
+    let g = new THREE.IcosahedronGeometry(1, 3);
+    g.deleteAttribute('normal'); g.deleteAttribute('uv');
+    g = mergeVertices(g);
+    const p = g.attributes.position, v = new THREE.Vector3();
+    const cuts = [];
+    for (let k = 0; k < 9; k++) cuts.push([new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize(), 0.62 + rand() * 0.3]);
+    for (let i = 0; i < p.count; i++) {
+      v.fromBufferAttribute(p, i);
+      const d = 1 + 0.35 * fbm3(v.x * 1.3 + seedOff, v.y * 1.3, v.z * 1.3, 3) + 0.08 * fbm3(v.x * 5, v.y * 5 + seedOff, v.z * 5, 2);
+      v.multiplyScalar(d);
+      for (const [n, off] of cuts) { const e = v.dot(n) - off; if (e > 0) v.addScaledVector(n, -e); } // fractured faces
+      v.y = Math.max(v.y, -0.55) * (v.y > 0 ? 0.8 : 1); // flatter base
+      p.setXYZ(i, v.x, v.y, v.z);
+    }
+    g.computeVertexNormals();
+    return g;
+  }
+  const dummy = new THREE.Object3D();
+  for (let vI = 0; vI < 3; vI++) {
+    const PER = 160;
+    const im = new THREE.InstancedMesh(rockGeo(vI * 41.7), rockMat, PER);
+    im.castShadow = im.receiveShadow = true;
+    let n = 0, guard = 0;
+    while (n < PER && guard++ < 5000) {
+      const s = sShip - 30 + rand() * 950;
+      const side = rand() < 0.5 ? -1 : 1;
+      const p = sideParams(s, side);
+      const onTalus = rand() < 0.65;
+      const xAbs = onTalus ? p.w + rand() * p.talusW * 0.85 : rand() * (p.w - 2);
+      if (!onTalus && xAbs < 9 && s < sShip + 420) continue;  // keep the racing line clear near the camera
+      const size = onTalus ? 1 + Math.pow(rand(), 2) * 4.5 : 0.5 + Math.pow(rand(), 3) * 2.8;
+      const { P, R } = frameAt(s);
+      dummy.position.copy(P).addScaledVector(R, side * xAbs);
+      dummy.position.y = groundAt(s, side * xAbs) + size * 0.25;
+      dummy.rotation.set(rand() * 0.6, rand() * 6.28, rand() * 0.6);
+      dummy.scale.set(size * (0.8 + rand() * 0.5), size * (0.6 + rand() * 0.4), size * (0.8 + rand() * 0.5));
+      dummy.updateMatrix();
+      im.setMatrixAt(n++, dummy.matrix);
+    }
+    im.count = n;
+    scene.add(im);
+  }
+  {
+    const im = new THREE.InstancedMesh(rockGeo(311.3), rockMat, 1400);
+    im.receiveShadow = true;
+    for (let n = 0; n < 1400; n++) {
+      const s = sShip - 25 + Math.pow(rand(), 1.3) * 520;
+      const side = rand() < 0.5 ? -1 : 1;
+      const p = sideParams(s, side);
+      const xAbs = rand() * (p.w + p.talusW * 0.3);
+      const size = 0.1 + Math.pow(rand(), 2.5) * 0.5;
+      const { P, R } = frameAt(s);
+      dummy.position.copy(P).addScaledVector(R, side * xAbs);
+      dummy.position.y = groundAt(s, side * xAbs) + size * 0.15;
+      dummy.rotation.set(rand() * 3, rand() * 6.28, rand() * 3);
+      dummy.scale.set(size, size * (0.5 + rand() * 0.4), size * (0.8 + rand() * 0.4));
+      dummy.updateMatrix(); im.setMatrixAt(n, dummy.matrix);
+    }
+    scene.add(im);
+  }
+
+  // ---------------------------------------------- natural arch set piece
+  {
+    const sArch = sShip + num('arch', 175);
+    const { P, T, R } = frameAt(sArch);
+    const pl = sideParams(sArch, -1), pr = sideParams(sArch, 1);
+    const hl = 48, hr = 42, apex = 74;
+    const xl = -(wallX(pl, hl) + 16), xr = wallX(pr, hr) + 16;
+    const ctrl = [
+      [xl, hl - 6], [xl * 0.75, hl + 6], [xl * 0.4, apex - 2], [0, apex], [xr * 0.4, apex - 3], [xr * 0.75, hr + 7], [xr, hr - 6],
+    ].map(([x, h]) => P.clone().addScaledVector(R, x).add(new THREE.Vector3(0, h, 0)));
+    const ac = new THREE.CatmullRomCurve3(ctrl, false, 'centripetal');
+    const NT = 160, NR = 28;
+    const ap = new Float32Array((NT + 1) * NR * 3);
+    const v = new THREE.Vector3(), c = new THREE.Vector3(), tg = new THREE.Vector3(), nrm = new THREE.Vector3();
+    for (let i = 0; i <= NT; i++) {
+      const t = i / NT;
+      ac.getPointAt(t, c); ac.getTangentAt(t, tg);
+      nrm.crossVectors(tg, T).normalize();               // in the cross-section plane
+      const leg = Math.pow(1 - Math.sin(Math.PI * t), 2);
+      const a = 6.5 + 11 * leg, b = 9 + 12 * leg;          // thickness (in-plane), depth (along canyon)
+      for (let j = 0; j < NR; j++) {
+        const th = (j / NR) * Math.PI * 2;
+        v.copy(c).addScaledVector(nrm, Math.cos(th) * a).addScaledVector(T, Math.sin(th) * b);
+        const dir = v.clone().sub(c).normalize();
+        const d = 3.2 * fbm3(v.x * 0.05, v.y * 0.05, v.z * 0.05, 4) + 1.1 * fbm3(v.x * 0.16, v.y * 0.3, v.z * 0.16, 2);
+        v.addScaledVector(dir, d);
+        const o = (i * NR + j) * 3; ap[o] = v.x; ap[o + 1] = v.y; ap[o + 2] = v.z;
+      }
+    }
+    const ai = [];
+    for (let i = 0; i < NT; i++) for (let j = 0; j < NR; j++) {
+      const a = i * NR + j, b = i * NR + ((j + 1) % NR), c2 = a + NR, d = b + NR;
+      ai.push(a, c2, b, b, c2, d);
+    }
+    const ag = new THREE.BufferGeometry();
+    ag.setAttribute('position', new THREE.BufferAttribute(ap, 3));
+    ag.setIndex(ai); ag.computeVertexNormals();
+    const arch = new THREE.Mesh(ag, rockMat);
+    arch.castShadow = arch.receiveShadow = true;
+    scene.add(arch);
+  }
+
+  // ---------------------------------------------- race gates
+  const gateMat = new THREE.MeshStandardMaterial({ color: 0x0a1418, emissive: new THREE.Color(0x46e6ff), emissiveIntensity: 7, roughness: 0.4 });
+  const membraneMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0x46e6ff).multiplyScalar(0.25), transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const gateDs = [120, 210];
+  for (const ds of gateDs) {
+    const { P, T, R } = frameAt(sShip + ds);
+    const g = new THREE.Group();
+    g.add(new THREE.Mesh(new THREE.TorusGeometry(8.5, 0.32, 12, 96), gateMat));
+    const tick = new THREE.Mesh(new THREE.TorusGeometry(9.3, 0.12, 8, 96, Math.PI * 0.35), gateMat);
+    tick.rotation.z = Math.PI * 0.32; g.add(tick);
+    const tick2 = tick.clone(); tick2.rotation.z = Math.PI * 1.32; g.add(tick2);
+    g.add(new THREE.Mesh(new THREE.CircleGeometry(8.3, 64), membraneMat));
+    g.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(R, UP, T.clone().negate()));
+    g.position.copy(P).add(new THREE.Vector3(0, 10, 0));
+    scene.add(g);
+  }
+
+  // ---------------------------------------------- the ship (placeholder built from primitives)
+  const ship = new THREE.Group();
+  {
+    const hull = new THREE.MeshPhysicalMaterial({ color: 0xeef1f4, metalness: 0.25, roughness: 0.32, clearcoat: 1, clearcoatRoughness: 0.15, envMap: envTex, envMapIntensity: 0.12 });
+    const dark = new THREE.MeshPhysicalMaterial({ color: 0x2c3238, metalness: 0.85, roughness: 0.32, envMap: envTex, envMapIntensity: 0.15 });
+    const glass = new THREE.MeshPhysicalMaterial({ color: 0x0b1820, metalness: 0.9, roughness: 0.05, clearcoat: 1, envMap: envTex, envMapIntensity: 0.25 });
+    const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: new THREE.Color(0x52eaff), emissiveIntensity: 4.2 });
+    const accent = new THREE.MeshStandardMaterial({ color: 0x00b8d4, emissive: new THREE.Color(0x00c8ff), emissiveIntensity: 2.2, roughness: 0.3 });
+    const add = (geo, mat, x, y, z, setup) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); if (setup) setup(m); m.castShadow = true; ship.add(m); return m; };
+
+    const prof = [[0, 3.6], [0.3, 2.9], [0.62, 1.7], [0.82, 0.3], [0.86, -0.9], [0.74, -2.1], [0.5, -2.75], [0, -2.85]]
+      .map(([r, y]) => new THREE.Vector2(r, y));
+    add(new THREE.LatheGeometry(prof, 32), hull, 0, 0, 0, (m) => { m.rotation.x = -Math.PI / 2; m.scale.set(1.15, 1, 0.52); });
+    add(new THREE.SphereGeometry(0.55, 32, 16), glass, 0, 0.33, -0.55, (m) => m.scale.set(0.95, 0.62, 2.1));
+    for (const sx of [-1, 1]) {
+      add(new THREE.CylinderGeometry(0.42, 0.52, 3.6, 24), dark, sx * 1.75, -0.08, 0.75, (m) => { m.rotation.x = Math.PI / 2; });
+      add(new THREE.SphereGeometry(0.42, 24, 12), hull, sx * 1.75, -0.08, -1.05, (m) => m.scale.set(1, 1, 1.9));
+      add(new THREE.CylinderGeometry(0.36, 0.36, 0.08, 24), glow, sx * 1.75, -0.08, 2.58, (m) => { m.rotation.x = Math.PI / 2; });
+      add(new THREE.BoxGeometry(1.25, 0.1, 1.9), hull, sx * 0.95, -0.05, 0.6, (m) => { m.rotation.z = sx * -0.08; });
+      add(new THREE.BoxGeometry(0.06, 0.06, 2.6), accent, sx * 0.72, 0.16, 0.2);
+      add(new THREE.BoxGeometry(0.07, 0.75, 1.1), hull, sx * 1.75, 0.45, 1.65, (m) => { m.rotation.x = -0.35; m.rotation.z = sx * -0.25; });
+      // exhaust plume: additive cone, bright at the nozzle and fading backward
+      const cone = new THREE.ConeGeometry(0.24, 3.2, 24, 6, true);
+      const cols = [], p = cone.attributes.position;
+      for (let i = 0; i < p.count; i++) { const k = Math.pow(Math.max(0, (1.6 - p.getY(i)) / 3.2), 2.6); cols.push(0.35 * k, 0.95 * k, 1.2 * k); }
+      cone.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+      const pm = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+      pm.color.setScalar(0.9);
+      const plume = new THREE.Mesh(cone, pm); plume.rotation.x = Math.PI / 2; plume.position.set(sx * 1.75, -0.08, 2.62 + 1.6);
+      ship.add(plume);
+    }
+    for (const [x, z] of [[-0.5, -1.2], [0.5, -1.2], [-0.5, 1.4], [0.5, 1.4]]) add(new THREE.CylinderGeometry(0.28, 0.28, 0.05, 20), glow, x, -0.46, z);
+    const pl = new THREE.PointLight(0x58e6ff, 18, 9, 2); pl.position.set(0, -1.2, 0.4); ship.add(pl);
+    const tl = new THREE.PointLight(0x58e6ff, 25, 10, 2); tl.position.set(0, 0, 4.2); ship.add(tl);
+  }
+  {
+    const { P, T, R } = F0;
+    const lat = num('lat', 2.5) * -turnSign;
+    const sx = new THREE.Vector3().copy(P).addScaledVector(R, lat);
+    ship.position.copy(sx); ship.position.y = groundAt(sShip, lat) + num('hover', 3.2);
+    ship.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(R, UP, T.clone().negate()));
+    ship.rotateZ(-turnSign * THREE.MathUtils.degToRad(num('bank', 22)));
+    ship.rotateX(THREE.MathUtils.degToRad(-2.5));
+    ship.scale.setScalar(1.15);
+    scene.add(ship);
+
+    // cyan glow on the sand under the ship
+    const dec = new THREE.Mesh(new THREE.PlaneGeometry(5, 8), new THREE.MeshBasicMaterial({
+      map: softDot(128, [[0, 'rgba(90,230,255,1)'], [0.4, 'rgba(60,200,255,.35)'], [1, 'rgba(0,0,0,0)']]),
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.14, polygonOffset: true, polygonOffsetFactor: -4,
+    }));
+    dec.rotation.x = -Math.PI / 2; dec.rotation.z = -Math.atan2(T.x, -T.z);
+    dec.position.set(sx.x, groundAt(sShip, lat) + 0.35, sx.z);
+    scene.add(dec);
+
+    // kicked-up dust trailing behind and under the ship
+    const dp = [], dcol = [];
+    for (let k = 0; k < 900; k++) {
+      const back = Math.pow(rand(), 0.8) * 16 - 1.5;
+      const spread = (rand() - 0.5) * (2.5 + back * 0.7);
+      const fs = sShip - back;
+      const { P: Pd, R: Rd } = frameAt(fs);
+      const lx = lat + spread;
+      const y = groundAt(fs, lx) + 0.15 + Math.pow(rand(), 2) * (0.4 + back * 0.12);
+      dp.push(Pd.x + Rd.x * lx, y, Pd.z + Rd.z * lx);
+      const b = 0.55 + rand() * 0.3; dcol.push(0.95 * b, 0.72 * b, 0.55 * b);
+    }
+    const dgeo = new THREE.BufferGeometry();
+    dgeo.setAttribute('position', new THREE.Float32BufferAttribute(dp, 3));
+    dgeo.setAttribute('color', new THREE.Float32BufferAttribute(dcol, 3));
+    scene.add(new THREE.Points(dgeo, new THREE.PointsMaterial({
+      size: 0.9, map: softDot(64, [[0, 'rgba(255,255,255,1)'], [1, 'rgba(255,255,255,0)']]),
+      vertexColors: true, transparent: true, opacity: 0.22, depthWrite: false,
+    })));
+  }
+
+  // ---------------------------------------------- chase camera (fov is set per screen shape in layout())
+  const camera = new THREE.PerspectiveCamera(62, 1, 0.3, 40000);
+  {
+    const back = num('camback', 13);
+    const C = frameAt(sShip - back);
+    camera.position.copy(C.P).addScaledVector(C.R, num('camlat', 1.0) * turnSign * -1);
+    camera.position.y = groundAt(sShip - back, 0) + num('camh', 7.0);
+    const look = frameAt(sShip + num('lookahead', 70)).P.clone();
+    look.y = num('looky', 9);
+    camera.lookAt(look);
+    camera.rotateZ(turnSign * THREE.MathUtils.degToRad(num('camroll', 4)));
+    camera.updateMatrixWorld();
+  }
+  const vanish = frameAt(sShip + 220).P.clone(); vanish.y = 25;
+
+  // ---------------------------------------------- HUD bits driven by the generator
+  document.getElementById('seedline').textContent = 'DAILY CANYON · SEED ' + fmtSeed(SEED);
+  const chunk = Math.floor(sShip / 200);
+  document.getElementById('chunks').textContent = `CHUNKS ${chunk}–${chunk + 4} OF ∞`;
+  {
+    const cv = document.getElementById('map'), g = cv.getContext('2d');
+    const Wm = cv.width, cx = Wm / 2, cy = Wm * 0.64, sc = Wm / 1300;
+    g.clearRect(0, 0, Wm, Wm);
+    const h0 = Math.atan2(F0.T.x, -F0.T.z);
+    const toMap = (v) => {
+      const dx = v.x - F0.P.x, dz = v.z - F0.P.z;
+      const fwd = dx * Math.sin(h0) - dz * Math.cos(h0);
+      const right = dx * Math.cos(h0) + dz * Math.sin(h0);
+      return [cx + right * sc, cy - fwd * sc];
+    };
+    const path = [];
+    for (let s = Math.max(0, sShip - 500); s < Math.min(L, sShip + 1100); s += 8) path.push(toMap(frameAt(s).P));
+    g.lineCap = g.lineJoin = 'round';
+    g.strokeStyle = 'rgba(230,150,100,.35)'; g.lineWidth = 34; g.beginPath(); path.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); g.stroke();
+    g.strokeStyle = 'rgba(255,225,190,.9)'; g.lineWidth = 6; g.stroke();
+    g.fillStyle = '#46e6ff';
+    for (const ds of [...gateDs, 300, 390, 480, 600, 720]) { const [x, y] = toMap(frameAt(sShip + ds).P); g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill(); }
+    g.save(); g.translate(cx, cy); g.fillStyle = '#ffffff'; g.shadowColor = '#46e6ff'; g.shadowBlur = 12;
+    g.beginPath(); g.moveTo(0, -16); g.lineTo(10, 12); g.lineTo(0, 6); g.lineTo(-10, 12); g.closePath(); g.fill(); g.restore();
+  }
+
+  // ---------------------------------------------- post-processing
+  const composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), num('bloom', 0.5), 0.55, num('thresh', 2.4)));
+  const blur = new ShaderPass({   // radial speed blur, centred on the vanishing point of the track ahead
+    uniforms: { tDiffuse: { value: null }, center: { value: new THREE.Vector2(0.5, 0.5) }, strength: { value: num('blur', 0.045) }, aspect: { value: 1 } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `uniform sampler2D tDiffuse; uniform vec2 center; uniform float strength; uniform float aspect; varying vec2 vUv;
+      void main(){
+        vec2 d = vUv - center; float r = length(d * vec2(aspect, 1.0));
+        float amt = strength * smoothstep(0.3, 1.0, r);
+        vec4 acc = vec4(0.0);
+        for (int i = 0; i < 20; i++) { float t = float(i) / 19.0; acc += texture2D(tDiffuse, vUv - d * amt * t); }
+        gl_FragColor = acc / 20.0;
+      }`,
+  });
+  composer.addPass(blur);
+  composer.addPass(new OutputPass());
+
+  return { seed: SEED, scene, camera, composer, blur, vanish, envRT, info: { sShip, turnSign, verts: S * V } };
+}
+
+// ================================================================ layout, render, regenerate
+let world = null, currentSeed = null, busy = false;
+
+function layout() {
+  if (!world) return;
+  const W = innerWidth, H = innerHeight;
+  renderer.setSize(W, H);
+  const { camera, composer, blur, vanish } = world;
+  const portrait = W / H < 1;
+  camera.fov = num('fov', portrait ? 84 : 62);     // portrait screens get a wider lens...
+  if (portrait) {                                  // ...and the frame slides toward the ship's side
+    const k = 1.22, shipRight = world.info.turnSign < 0;
+    camera.aspect = (W * k) / H;
+    camera.setViewOffset(W * k, H, shipRight ? W * (k - 1) : 0, 0, W, H);
+  } else {
+    camera.aspect = W / H;
+    camera.clearViewOffset();
+  }
+  camera.updateProjectionMatrix();
+  composer.setSize(W, H);
+  const vp = vanish.clone().project(camera);
+  blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
+  blur.uniforms.aspect.value = W / H;
+  composer.render();
+}
+
+function disposeWorld(w) {
+  w.scene.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    for (const m of o.material ? [].concat(o.material) : []) { if (m.map) m.map.dispose(); m.dispose(); }
+    if (o.isLight && o.dispose) o.dispose();
+  });
+  for (const p of w.composer.passes) if (p.dispose) p.dispose();
+  w.composer.dispose();
+  w.envRT.dispose();
+}
+
+const nextPaint = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+async function generate(seed) {
+  if (busy) return;
+  busy = true; currentSeed = seed; window.__ready = false;
+  overlayMsg.textContent = 'Generating canyon · seed ' + fmtSeed(seed);
+  overlay.classList.add('on');
+  await nextPaint();   // let the overlay show before the heavy, synchronous build
+  const t0 = performance.now();
+  try {
+    if (world) { disposeWorld(world); world = null; }
+    world = buildWorld(seed);
+    layout();
+    renderer.getContext().finish();
+  } catch (e) {
+    console.error(e);
+    overlayMsg.textContent = 'Something went wrong generating this canyon: ' + e.message;
+    busy = false;
+    return;
+  }
+  overlay.classList.remove('on');
+  busy = false;
+  for (let i = 0; i < 6; i++) await nextPaint();
+  window.__info = { ...world.info, seed: fmtSeed(seed), ms: Math.round(performance.now() - t0) };
+  window.__ready = true;
+}
+
+function seedFromLocation() {
+  const m = /^#seed-([0-9a-f]{1,8})$/i.exec(location.hash);
+  if (m) return parseInt(m[1], 16);
+  if (Q.has('seed')) { const s = parseInt(Q.get('seed')); if (Number.isFinite(s)) return s >>> 0; }
+  return DEFAULT_SEED;
+}
+
+function newCanyon() {
+  if (busy) return;
+  const s = ((Math.random() * 0x0FFFFFFF) >>> 0) || 1;
+  generate(s);
+  try { location.hash = 'seed-' + s.toString(16); } catch { /* hash is optional */ }
+}
+
+document.getElementById('newseed').addEventListener('click', newCanyon);
+addEventListener('keydown', (e) => { if ((e.key === 'n' || e.key === 'N') && !e.metaKey && !e.ctrlKey && !e.altKey) newCanyon(); });
+addEventListener('hashchange', () => { const s = seedFromLocation(); if (s !== currentSeed) generate(s); });
+let resizeTimer;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (!busy) layout(); }, 150); });
+
+generate(seedFromLocation());

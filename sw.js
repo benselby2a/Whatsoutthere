@@ -48,6 +48,9 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+  // The canyon demo in /canyon/ is a separate page: leave it to the network so
+  // updates to it show up immediately instead of being cached forever here.
+  if (url.pathname.includes("/canyon/")) return;
 
   event.respondWith(
     caches.match(event.request).then((cached) => {
