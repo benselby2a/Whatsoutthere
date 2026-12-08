@@ -91,6 +91,12 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `ao`, `bounce` | strength of sky shadowing / bounce light | 0.55, 3.5 |
 | `noise` | `live` works the rock noise out per pixel every frame (the old, slower way), to compare with `stats` | cached |
 
+## Quick check
+
+`node canyon/tools/check.cjs` loads the page in headless Chromium at a tiny size and tries
+the camera controls (pan, the Pan switch, panning into a wall, orbit, reset, two-finger
+touch), printing PASS/FAIL per step. It takes under half a minute.
+
 ## Screenshots
 
 `node canyon/tools/render.cjs out.png "seed=0x2C0FFEE" 2` renders the page with headless
