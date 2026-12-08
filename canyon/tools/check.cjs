@@ -69,6 +69,14 @@ server.listen(0, async () => {
     await touch('touchEnd', []); ok = await settle(); b = await dbg();
     check('two-finger touch pans', ok && dist(a.target, b.target) > 0.5 && b.inside && b.targetInside, `moved ${dist(a.target, b.target).toFixed(2)} m`);
 
+    a = await dbg();
+    await page.click('#fly');
+    await page.waitForTimeout(1500);
+    b = await dbg();
+    check('Fly moves the ship and keeps drawing', b.flying && b.looping && dist(a.ship, b.ship) > 1 && b.inside, `ship moved ${dist(a.ship, b.ship).toFixed(1)} m`);
+    await page.click('#fly'); ok = await settle(); b = await dbg();
+    check('Pause stops it and the picture refines', ok && !b.flying && b.settled === true && b.inside);
+
     check('no page errors', errors.length === 0, errors.join(' | '));
   } catch (e) {
     check('ran to the end', false, e.message.split('\n')[0]);

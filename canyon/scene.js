@@ -599,10 +599,11 @@ class TAAPass extends Pass {
       uniforms: {
         tCur: { value: null }, tHist: { value: null }, tDepth: { value: null }, uTexel: { value: new THREE.Vector2() },
         uProjInv: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() }, uPrevVP: { value: new THREE.Matrix4() }, uValid: { value: 0 },
+        uShipInv: { value: new THREE.Matrix4() }, uShipPrev: { value: new THREE.Matrix4() },
       },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
       fragmentShader: `
-        uniform sampler2D tCur, tHist, tDepth; uniform vec2 uTexel; uniform mat4 uProjInv, uCamWorld, uPrevVP; uniform float uValid;
+        uniform sampler2D tCur, tHist, tDepth; uniform vec2 uTexel; uniform mat4 uProjInv, uCamWorld, uPrevVP, uShipInv, uShipPrev; uniform float uValid;
         varying vec2 vUv;
         vec3 tm(vec3 c){ return c / (1.0 + max(c.r, max(c.g, c.b))); }       // blend in a squashed range,
         vec3 itm(vec3 c){ return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3); } // so bright pixels don't dominate
@@ -628,7 +629,11 @@ class TAAPass extends Pass {
           }
           float z = texture2D(tDepth, vUv).x;
           vec4 v = uProjInv * vec4(vUv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0); v /= v.w;
-          vec4 pc = uPrevVP * (uCamWorld * v);
+          vec4 w = uCamWorld * v;
+          // a point on the moving ship was carried along with it: find it where the ship was
+          vec3 sp = (uShipInv * w).xyz;
+          if (all(lessThan(abs(sp - vec3(0.0, 0.25, -0.3)), vec3(2.6, 1.1, 3.6)))) w = uShipPrev * vec4(sp, 1.0);
+          vec4 pc = uPrevVP * w;
           vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
           float a = 1.0;
           vec3 h = cur;
@@ -656,11 +661,13 @@ class TAAPass extends Pass {
     u.uTexel.value.set(1 / readBuffer.width, 1 / readBuffer.height);
     u.uProjInv.value.copy(cam.projectionMatrixInverse); u.uCamWorld.value.copy(cam.matrixWorld);
     u.uPrevVP.value.copy(this.prevVP); u.uValid.value = this.valid ? 1 : 0;
+    if (this.ship) { u.uShipInv.value.copy(this.ship.matrixWorld).invert(); u.uShipPrev.value.copy(this.shipPrev || this.ship.matrixWorld); }
     this.fsQuad.material = this.material; renderer.setRenderTarget(dst); this.fsQuad.render(renderer);
     this.copyMat.uniforms.t.value = dst.texture;
     this.fsQuad.material = this.copyMat; renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer); this.fsQuad.render(renderer);
     this.cur = 1 - this.cur; this.valid = true;
     this.prevVP.multiplyMatrices(this.projUnjit, cam.matrixWorldInverse);   // where things were, for next frame
+    if (this.ship) (this.shipPrev ||= new THREE.Matrix4()).copy(this.ship.matrixWorld);
   }
   dispose() { for (const r of this.hist) r.dispose(); this.material.dispose(); this.copyMat.dispose(); this.fsQuad.dispose(); }
 }
@@ -1121,6 +1128,9 @@ function buildWorld(SEED) {
         const p = sideParams(s, side);
         onTalus = rand() < talusShare;
         lat = side * (onTalus ? p.w + rand() * p.talusW * 0.85 : rand() * (p.w - 2));
+        if (!onTalus && s > sShip + 420 && s < sShip + 920 && Math.abs(lat) < 11) {   // clear of the flight line
+          lat = side * (11 + Math.max(0, p.w - 13) * (1 - Math.abs(lat) / 11));
+        }
         size = onTalus ? 1 + Math.pow(rand(), 2) * 4.5 : 0.5 + Math.pow(rand(), 3) * 2.8;
       }
       if (!onTalus && Math.abs(lat) < 9 && s < sShip + 420) continue;  // keep the racing line clear near the camera
@@ -1550,9 +1560,109 @@ function buildWorld(SEED) {
     scene.add(g);
   }
 
+  // ---------------------------------------------- the flight: a line the ship can fly along
+  // Sampled every metre, from just before the opening shot to near the edge of the wide shadow
+  // map. It swings wide before a bend and cuts in toward the apex, rises through the gates and
+  // floats a few metres over a smoothed floor; the ship banks as hard as the line turns at
+  // flying speed. Everything here is worked out once, so flying costs only table look-ups.
+  const lat0 = num('lat', 2.5) * -turnSign, HOVER = num('hover', 3.2);
+  const fly = (() => {
+    const V = Math.max(5, num('speed', 50));
+    const s0 = sShip;
+    let s1 = Math.min(L - 150, sShip + 900);
+    while (s1 > s0 + 250 && frameAt(s1).P.distanceTo(focus) > 560) s1 -= 10;
+    const A = s0 - 70, n = Math.ceil(s1 + 70 - A) + 1, iS = s0 - A;
+    const F = () => new Float32Array(n);
+    const PX = F(), PZ = F(), RX = F(), RZ = F(), LAT = F(), GY = F(), X = F(), Y = F(), Z = F(), HD = F(), BANK = F(), PITCH = F(), GW = F();
+    const box = (a, r) => {   // running-mean smoothing, r samples each way
+      const c = new Float64Array(n + 1);
+      for (let i = 0; i < n; i++) c[i + 1] = c[i] + a[i];
+      for (let i = 0; i < n; i++) { const lo = Math.max(0, i - r), hi = Math.min(n - 1, i + r); a[i] = (c[hi + 1] - c[lo]) / (hi - lo + 1); }
+    };
+    const kap = (s) => (headingAt(s + 8) - headingAt(s - 8)) / 16;   // > 0: bending right
+    for (let i = 0; i < n; i++) {
+      const s = A + i, { P, R } = frameAt(s);
+      PX[i] = P.x; PZ[i] = P.z; RX[i] = R.x; RZ[i] = R.z;
+      const raw = 1500 * (kap(s) - 0.9 * kap(s + 50)) + 2.5 * n1(s / 140, 81);
+      const lim = Math.max(1.5, Math.min(7, sideParams(s, raw < 0 ? -1 : 1).w - 6));
+      LAT[i] = Math.max(-lim, Math.min(lim, raw));
+      for (const ds of gateDs) GW[i] = Math.max(GW[i], Math.exp(-(((s - sShip - ds) / 30) ** 2)));
+    }
+    box(LAT, 25); box(LAT, 25);
+    const d0 = lat0 - LAT[iS];   // start from where the ship sits in the opening shot
+    for (let i = 0; i < n; i++) LAT[i] = (i <= iS ? lat0 : LAT[i] + d0 * Math.exp(-(i - iS) / 45)) * (1 - GW[i]);
+    for (let i = 0; i < n; i++) GY[i] = groundAt(A + i, LAT[i]);
+    { const g = GY.slice(); for (let i = 0; i < n; i++) for (let k = -3; k <= 3; k++) GY[i] = Math.max(GY[i], g[Math.min(n - 1, Math.max(0, i + k))]); }
+    box(GY, 8); box(GY, 8);
+    for (let i = 0; i < n; i++) {
+      X[i] = PX[i] + RX[i] * LAT[i]; Z[i] = PZ[i] + RZ[i] * LAT[i];
+      Y[i] = GY[i] + HOVER + (10 - GY[i] - HOVER) * GW[i];   // gates are centred 10 m up
+    }
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1);
+      HD[i] = Math.atan2(X[b] - X[a], -(Z[b] - Z[a]));
+      if (i) HD[i] = HD[i - 1] + Math.atan2(Math.sin(HD[i] - HD[i - 1]), Math.cos(HD[i] - HD[i - 1]));   // unwrapped
+      PITCH[i] = Math.atan((Y[b] - Y[a]) / (b - a));
+    }
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, i - 2), b = Math.min(n - 1, i + 2);
+      const k = (HD[b] - HD[a]) / (b - a);
+      BANK[i] = Math.max(-0.6, Math.min(0.6, 0.6 * Math.atan(V * V * k / 9.81)));
+    }
+    box(BANK, 12); box(BANK, 12); box(PITCH, 6);
+    const at = (arr, s) => { const x = Math.min(n - 1.0001, Math.max(0, s - A)), i = Math.floor(x); return arr[i] + (arr[i + 1] - arr[i]) * (x - i); };
+    const vR = new THREE.Vector3(), vB = new THREE.Vector3(), m4 = new THREE.Matrix4();
+    // put an object (the ship) where the line is at s, t seconds into the flight
+    function pose(s, t, o) {
+      const h = at(HD, s);
+      vR.set(Math.cos(h), 0, Math.sin(h)); vB.set(-Math.sin(h), 0, Math.cos(h));
+      o.position.set(at(X, s), at(Y, s) + 0.09 * Math.sin(t * 2.3), at(Z, s));
+      o.quaternion.setFromRotationMatrix(m4.makeBasis(vR, UP, vB));
+      o.rotateZ(-at(BANK, s) + 0.025 * Math.sin(t * 1.7));
+      o.rotateX(at(PITCH, s) + THREE.MathUtils.degToRad(-2.5));
+    }
+    // chase camera at s: behind, a little toward the canyon's middle, looking well up the line
+    function chase(s, cam, look) {
+      const c = s - 15, lift = at(Y, c) - at(GY, c) - HOVER, cl = 0.4 * at(LAT, c);
+      cam.set(at(PX, c) + at(RX, c) * cl, at(GY, c) + 6 + 0.7 * lift, at(PZ, c) + at(RZ, c) * cl);
+      const f = s + 70;
+      look.set(at(PX, f), 2 + 0.5 * lift, at(PZ, f));
+      return -at(BANK, s) * 0.2;   // camera roll: leaning a little into the turn
+    }
+    return { V, s0, s1, at, pose, chase, LAT, PX, PZ, RX, RZ, HD, GY, Y, GW };
+  })();
+  // dust thrown up by the ship. Each grain stays put in the world while the ship flies on: it
+  // was kicked up at a spot on the line (sp), and rises and spreads as the ship gets further
+  // ahead (b metres); once it's bEnd behind, it starts again under the ship.
+  //   spread(i, b): sideways offset   write(i, b, x, ground, z): store the grain
+  const trails = [];
+  function makeTrail(N, bMin, bEnd, b0, spread, write) {
+    const sp = new Float32Array(N), cx = new Float32Array(N), cz = new Float32Array(N), rx = new Float32Array(N), rz = new Float32Array(N);
+    const gC = new Float32Array(N), gE = new Float32Array(N);
+    const spawn = (i, s) => {
+      const lat = fly.at(fly.LAT, s);
+      sp[i] = s; rx[i] = fly.at(fly.RX, s); rz[i] = fly.at(fly.RZ, s);
+      cx[i] = fly.at(fly.PX, s) + rx[i] * lat; cz[i] = fly.at(fly.PZ, s) + rz[i] * lat;
+      gC[i] = groundAt(s, lat); gE[i] = groundAt(s, lat + spread(i, bEnd[i]));
+    };
+    for (let i = 0; i < N; i++) spawn(i, fly.s0 - b0[i]);
+    const update = (sCur) => {
+      for (let i = 0; i < N; i++) {
+        let b = sCur - sp[i];
+        if (b > bEnd[i] && b < 2 * bEnd[i] - bMin) { spawn(i, sp[i] + bEnd[i] - bMin); b = sCur - sp[i]; }
+        if (b < bMin || b > bEnd[i]) { spawn(i, sCur - bMin - Math.random() * (bEnd[i] - bMin)); b = sCur - sp[i]; }
+        const off = spread(i, b), end = spread(i, bEnd[i]);
+        write(i, b, cx[i] + rx[i] * off, gC[i] + (gE[i] - gC[i]) * (end ? off / end : 0), cz[i] + rz[i] * off);
+      }
+    };
+    trails.push(update);
+    return update;
+  }
+
   // ---------------------------------------------- the ship (placeholder built from primitives)
   const ship = new THREE.Group();
   const shipInv = { value: new THREE.Matrix4() };
+  let shipDecal = null;
   {
     const hull = new THREE.MeshPhysicalMaterial({ color: 0xeef1f4, metalness: 0.25, roughness: 0.32, clearcoat: 1, clearcoatRoughness: 0.15, envMap: envTex, envMapIntensity: 0.12 });
     const dark = new THREE.MeshPhysicalMaterial({ color: 0x2c3238, metalness: 0.85, roughness: 0.32, envMap: envTex, envMapIntensity: 0.15 });
@@ -1636,9 +1746,9 @@ function buildWorld(SEED) {
   }
   {
     const { P, T, R } = F0;
-    const lat = num('lat', 2.5) * -turnSign;
+    const lat = lat0;
     const sx = new THREE.Vector3().copy(P).addScaledVector(R, lat);
-    ship.position.copy(sx); ship.position.y = groundAt(sShip, lat) + num('hover', 3.2);
+    ship.position.copy(sx); ship.position.y = groundAt(sShip, lat) + HOVER;
     ship.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(R, UP, T.clone().negate()));
     ship.rotateZ(-turnSign * THREE.MathUtils.degToRad(num('bank', 22)));
     ship.rotateX(THREE.MathUtils.degToRad(-2.5));
@@ -1648,7 +1758,7 @@ function buildWorld(SEED) {
     shipInv.value.copy(ship.matrixWorld).invert();
 
     // cyan glow on the sand under the ship
-    const dec = new THREE.Mesh(new THREE.PlaneGeometry(5, 8), new THREE.MeshBasicMaterial({
+    const dec = shipDecal = new THREE.Mesh(new THREE.PlaneGeometry(5, 8), new THREE.MeshBasicMaterial({
       map: softDot(128, [[0, 'rgba(90,230,255,1)'], [0.4, 'rgba(60,200,255,.35)'], [1, 'rgba(0,0,0,0)']]),
       transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.14, polygonOffset: true, polygonOffsetFactor: -4,
     }));
@@ -1656,25 +1766,31 @@ function buildWorld(SEED) {
     dec.position.set(sx.x, groundAt(sShip, lat) + 0.35, sx.z);
     scene.add(dec);
 
-    // kicked-up dust trailing behind and under the ship
-    const dp = [], dcol = [];
-    for (let k = 0; k < 900; k++) {
-      const back = Math.pow(rand(), 0.8) * 16 - 1.5;
-      const spread = (rand() - 0.5) * (2.5 + back * 0.7);
-      const fs = sShip - back;
-      const { P: Pd, R: Rd } = frameAt(fs);
-      const lx = lat + spread;
-      const y = groundAt(fs, lx) + 0.15 + Math.pow(rand(), 2) * (0.4 + back * 0.12);
-      dp.push(Pd.x + Rd.x * lx, y, Pd.z + Rd.z * lx);
-      const b = 0.55 + rand() * 0.3; dcol.push(0.95 * b, 0.72 * b, 0.55 * b);
+    // kicked-up dust trailing behind and under the ship (a trail: see makeTrail)
+    const KN = 900, kEnd = new Float32Array(KN), kB0 = new Float32Array(KN), kU = new Float32Array(KN), kH = new Float32Array(KN), dcol = [];
+    const rK = mulberry32(SEED ^ 0x7A11);
+    for (let k = 0; k < KN; k++) {
+      const r1 = rand(), r2 = rand(), r3 = rand(), r4 = rand();
+      kEnd[k] = -1 + 15.5 * Math.sqrt(rK());              // most grains settle soon after the ship passes
+      kB0[k] = -1.5 + Math.pow(r1, 0.8) * (kEnd[k] + 1.5);
+      kU[k] = r2 - 0.5; kH[k] = r3 * r3;
+      const b = 0.55 + r4 * 0.3; dcol.push(0.95 * b, 0.72 * b, 0.55 * b);
     }
+    const dpos = new Float32Array(KN * 3);
     const dgeo = new THREE.BufferGeometry();
-    dgeo.setAttribute('position', new THREE.Float32BufferAttribute(dp, 3));
+    dgeo.setAttribute('position', new THREE.BufferAttribute(dpos, 3).setUsage(THREE.DynamicDrawUsage));
     dgeo.setAttribute('color', new THREE.Float32BufferAttribute(dcol, 3));
-    scene.add(new THREE.Points(dgeo, new THREE.PointsMaterial({
+    const kickUpdate = makeTrail(KN, -1.5, kEnd, kB0, (i, b) => kU[i] * (2.5 + b * 0.7), (i, b, x, g, z) => {
+      dpos[i * 3] = x; dpos[i * 3 + 1] = g + 0.15 + kH[i] * (0.4 + b * 0.12); dpos[i * 3 + 2] = z;
+    });
+    trails[trails.length - 1] = (sc) => { kickUpdate(sc); dgeo.attributes.position.needsUpdate = true; };
+    kickUpdate(fly.s0);
+    const kp = new THREE.Points(dgeo, new THREE.PointsMaterial({
       size: 0.9, map: softDot(64, [[0, 'rgba(255,255,255,1)'], [1, 'rgba(255,255,255,0)']]),
       vertexColors: true, transparent: true, opacity: 0.22, depthWrite: false,
-    })));
+    }));
+    kp.frustumCulled = false;
+    scene.add(kp);
   }
 
   // ---------------------------------------------- dust in the air: floating motes and a dust devil
@@ -1710,6 +1826,7 @@ function buildWorld(SEED) {
             gl_Position = projectionMatrix * mv;
             float px = aSize * uScale / -mv.z;
             vA = aAlpha * min(1.0, px * px);             // sub-pixel motes fade instead of shrinking
+            vA *= smoothstep(2.0, 12.0, -mv.z);            // and puffs right in front of the lens fade out
             gl_PointSize = max(px, 1.0);
           }`,
         fragmentShader: `varying vec3 vCol; varying float vA;
@@ -1738,18 +1855,38 @@ function buildWorld(SEED) {
         u.uScale.value = r.getDrawingBufferSize(tmpV2).y / (2 * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2)) * (cam.view && cam.view.enabled ? cam.view.fullHeight / cam.view.height : 1);
       };
       scene.add(pm); dustParts.push(pm);
+      return g;
     };
     const tmpV2 = new THREE.Vector2();
     { // motes: fine dust hanging in the air around the ship, thicker near the ground
-      const p3 = [], sz = [], al = [];
-      for (let k = 0; k < 4000; k++) {
-        const s = sShip - 25 + rD() * 170, side = rD() < 0.5 ? -1 : 1, prm = sideParams(s, side);
-        const lat = side * rD() * (prm.w + prm.talusW * 0.6), h = 0.3 + Math.pow(rD(), 1.6) * 70;
+      // (they stay in a stretch from 25 m behind the ship to 145 m ahead: when it flies on, the
+      // ones left behind are moved up ahead of it)
+      const MN = 4000, p3 = new Float32Array(MN * 3), sz = [], al = [];
+      const mS = new Float32Array(MN), mSide = new Float32Array(MN), mF = new Float32Array(MN), mH = new Float32Array(MN);
+      const place = (k) => {
+        const s = mS[k], prm = sideParams(s, mSide[k]), lat = mSide[k] * mF[k] * (prm.w + prm.talusW * 0.6);
         const { P, R } = frameAt(s);
-        p3.push(P.x + R.x * lat, groundAt(s, lat) + h, P.z + R.z * lat);
+        p3[k * 3] = P.x + R.x * lat; p3[k * 3 + 1] = groundAt(s, lat) + mH[k]; p3[k * 3 + 2] = P.z + R.z * lat;
+      };
+      for (let k = 0; k < MN; k++) {
+        mS[k] = sShip - 25 + rD() * 170; mSide[k] = rD() < 0.5 ? -1 : 1;
+        mF[k] = rD(); mH[k] = 0.3 + Math.pow(rD(), 1.6) * 70;
+        place(k);
         sz.push(0.025 + Math.pow(rD(), 3) * 0.05); al.push(0.35 + rD() * 0.5);
       }
-      makePoints(p3, sz, al, true);
+      const g = makePoints(p3, sz, al, true), arr = g.attributes.position.array;
+      g.attributes.position.setUsage(THREE.DynamicDrawUsage);
+      trails.push((sc) => {
+        let moved = false;
+        for (let k = 0; k < MN; k++) {
+          if (mS[k] >= sc - 25 && mS[k] <= sc + 145) continue;
+          mS[k] = mS[k] < sc - 25 && mS[k] > sc - 60 ? mS[k] + 170 : sc - 25 + Math.random() * 170;
+          mS[k] = Math.min(mS[k], L - 5);
+          place(k); moved = true;
+          arr[k * 3] = p3[k * 3]; arr[k * 3 + 1] = p3[k * 3 + 1]; arr[k * 3 + 2] = p3[k * 3 + 2];
+        }
+        if (moved) g.attributes.position.needsUpdate = true;
+      });
     }
     { // a dust devil out on the floor ahead: a leaning, swaying funnel that widens upward,
       // with a skirt of dust around its foot
@@ -1770,18 +1907,21 @@ function buildWorld(SEED) {
       makePoints(p3, sz, al, false);
     }
     { // the ship's wake: a billowing trail of dust kicked up from the floor, rising and spreading
-      // as it falls behind
-      const F = frameAt(sShip), latS = (ship.position.x - F.P.x) * F.R.x + (ship.position.z - F.P.z) * F.R.z;
-      const p3 = [], sz = [], al = [];
-      for (let k = 0; k < 1800; k++) {
-        const back = 1 + Math.pow(rD(), 0.9) * 45, spread = (rD() - 0.5) * (1.6 + back * 0.45);
-        const fs = sShip - back, { P, R } = frameAt(fs), lx = latS + spread;
-        const h = 0.1 + Math.pow(rD(), 1.5) * (0.5 + back * 0.17);
-        p3.push(P.x + R.x * lx, groundAt(fs, lx) + h, P.z + R.z * lx);
-        sz.push(0.35 + back * 0.05 + rD() * 0.6);
-        al.push(0.16 * (1 - back / 48) * (0.5 + rD()));
+      // as it falls behind (a trail: see makeTrail)
+      const WN = 1800, wEnd = new Float32Array(WN).fill(46), wB0 = new Float32Array(WN), wU = new Float32Array(WN), wH = new Float32Array(WN), wS = new Float32Array(WN), wA = new Float32Array(WN);
+      for (let k = 0; k < WN; k++) {
+        wB0[k] = 1 + Math.pow(rD(), 0.9) * 45; wU[k] = rD() - 0.5; wH[k] = Math.pow(rD(), 1.5); wS[k] = rD(); wA[k] = rD();
       }
-      makePoints(p3, sz, al, false);
+      const p3 = new Float32Array(WN * 3), sz = new Float32Array(WN), al = new Float32Array(WN);
+      const geo = makePoints(p3, sz, al, false), P3 = geo.attributes.position, SZ = geo.attributes.aSize, AL = geo.attributes.aAlpha;
+      for (const a of [P3, SZ, AL]) a.setUsage(THREE.DynamicDrawUsage);
+      const upd = makeTrail(WN, 1, wEnd, wB0, (i, b) => wU[i] * (1.6 + b * 0.45), (i, b, x, g, z) => {
+        P3.array[i * 3] = x; P3.array[i * 3 + 1] = g + 0.1 + wH[i] * (0.5 + b * 0.17); P3.array[i * 3 + 2] = z;
+        SZ.array[i] = 0.35 + b * 0.05 + wS[i] * 0.6;
+        AL.array[i] = 0.16 * (1 - b / 48) * (0.5 + wA[i]);
+      });
+      trails[trails.length - 1] = (sc) => { upd(sc); P3.needsUpdate = SZ.needsUpdate = AL.needsUpdate = true; };
+      upd(fly.s0);
     }
   }
 
@@ -1890,8 +2030,9 @@ function buildWorld(SEED) {
   const roll0 = turnSign * THREE.MathUtils.degToRad(num('camroll', 4));
 
   // ---------------------------------------------- keep an orbiting camera inside the canyon
-  const i0 = Math.max(0, Math.floor((sShip - 400) / STEP)), i1 = Math.min(S - 1, Math.ceil((sShip + 400) / STEP));
+  let freeS = sShip;   // the stretch searched follows the ship
   function isFree(p) {
+    const i0 = Math.max(0, Math.floor((freeS - 400) / STEP)), i1 = Math.min(S - 1, Math.ceil((freeS + 400) / STEP));
     let best = Infinity, bi = i0;
     for (let i = i0; i <= i1; i++) { const P = frames[i].P; const d = (p.x - P.x) ** 2 + (p.z - P.z) ** 2; if (d < best) { best = d; bi = i; } }
     const { P, R } = frames[bi];
@@ -1911,6 +2052,32 @@ function buildWorld(SEED) {
     const cam = P.clone().addScaledVector(R, -f.side * 8); cam.y = P.y + Math.min(h, 30);
     return [cam.toArray(), tgt.toArray(), list.length];
   }
+
+  // ---------------------------------------------- flying: put the ship (and what follows it) at s
+  // blend 0..1 eases from the opening shot's pose into the flying one
+  const shipRest = ship.quaternion.clone(), shipRestP = ship.position.clone(), poser = new THREE.Object3D();
+  fly.pose(fly.s0, 0, poser);
+  const restDQ = shipRest.clone().multiply(poser.quaternion.clone().invert()), restDP = shipRestP.clone().sub(poser.position);
+  const qI = new THREE.Quaternion(), qT = new THREE.Quaternion();
+  const casters = [];
+  ship.traverse((o) => { if (o.isMesh && o.castShadow) casters.push(o); });
+  function flyAt(s, t, blend) {
+    fly.pose(s, t, ship);
+    if (blend < 1) {
+      ship.position.addScaledVector(restDP, 1 - blend);
+      ship.quaternion.premultiply(qT.slerpQuaternions(qI, restDQ, 1 - blend));
+    }
+    ship.updateMatrixWorld(true);
+    shipInv.value.copy(ship.matrixWorld).invert();
+    const lat = fly.at(fly.LAT, s), g = groundAt(s, lat);
+    shipDecal.position.set(ship.position.x, g + 0.35, ship.position.z);
+    shipDecal.rotation.z = -fly.at(fly.HD, s);
+    shipDecal.material.opacity = 0.14 * Math.max(0, 1 - (ship.position.y - g - HOVER) / 5);
+    for (const u of trails) u(s);
+    vanish.copy(frameAt(Math.min(L, s + 220)).P); vanish.y = 25;
+    freeS = s;
+  }
+  const shipCast = (on) => { for (const m of casters) m.castShadow = on; };
 
   // ---------------------------------------------- HUD bits driven by the generator
   document.getElementById('seedline').textContent = 'DAILY CANYON · SEED ' + fmtSeed(SEED);
@@ -1966,6 +2133,7 @@ function buildWorld(SEED) {
   const atmos = new AtmospherePass(camera, sun, sunDir);
   composer.addPass(atmos);
   const taa = TAA ? new TAAPass(camera, atmos) : null;
+  if (taa) taa.ship = ship;
   if (taa) composer.addPass(taa);
   const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), num('bloom', 0.5), 0.55, num('thresh', 2.4));
   composer.addPass(bloom);
@@ -2023,7 +2191,7 @@ function buildWorld(SEED) {
   composer.addPass(lens);
 
   const sunU = new THREE.Vector3().crossVectors(sunDir, UP).normalize(), sunV = new THREE.Vector3().crossVectors(sunU, sunDir);
-  return { seed: SEED, scene, camera, ship, taa, taaFrame: 0, nearSun, nearBase: new THREE.Vector3(), nearKey: '', sunDir, composer, atmos, lens, bloom, blur, vanish, sun, sunBase: sun.position.clone(), sunU, sunV, envRT, pivot, roll0, roll: roll0, touched: false, isFree, featureView, info: { sShip, turnSign, verts: S * V, farVerts, bakeMs, plants: plantCount } };
+  return { seed: SEED, scene, camera, ship, taa, taaFrame: 0, nearSun, nearBase: new THREE.Vector3(), nearKey: '', sunDir, composer, atmos, lens, bloom, blur, vanish, sun, sunBase: sun.position.clone(), sunU, sunV, envRT, pivot, roll0, roll: roll0, touched: false, isFree, featureView, fly, flyAt, shipCast, info: { sShip, turnSign, verts: S * V, farVerts, bakeMs, plants: plantCount } };
 }
 
 // ================================================================ layout, render, camera controls, regenerate
@@ -2076,7 +2244,12 @@ function renderWorld() {
     camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
     acc.jittered = true;
   }
+  // while flying, the ship's shadow comes from the tight map only (redrawn every frame): a
+  // redraw of the wide map then leaves the ship out, or its shadow would stay behind
+  const noShip = flight.on && world.sun.shadow.needsUpdate;
+  if (noShip) world.shipCast(false);
   composer.render();
+  if (noShip) world.shipCast(true);
   renders++;
   acc.k = ACC_N > 0 ? 0 : -1;               // this view can now be refined
   window.__settled = ACC_N === 0;
@@ -2295,17 +2468,78 @@ function tick() {
   lastT = now;
   const k = dtMs / (1000 / 60);
   controls.dampingFactor = 1 - Math.pow(1 - DAMP, k);
-  if (stepCamera(k)) { still = 0; renderWorld(); if (rawMs) noteFrame(rawMs, now); } else still++;
+  if (flight.on) stepFlight(dtMs / 1000);
+  if (stepCamera(k) || flight.on) { still = 0; renderWorld(); if (rawMs) noteFrame(rawMs, now); } else still++;
 
   // keep going while a gesture is active or the camera is still easing to a stop; the 4 s cap
   // is a backstop so nothing can ever leave the page redrawing after the gesture has ended
   // (kick() rather than a fresh requestAnimationFrame: the controls' 'change' event may already
   // have queued the next frame, and two queued ticks would draw every frame twice)
-  if (moving || (still < 4 && performance.now() < coastUntil)) { kick(); return; }
+  if (moving || flight.on || (still < 4 && performance.now() < coastUntil)) { kick(); return; }
   lastT = 0;
   if (acc.k >= 0) { accFrame(); if (acc.k >= 0) kick(); }   // settled: refine, one frame per refresh
 }
 const kick = () => { if (!rafId) rafId = requestAnimationFrame(tick); };
+
+// ---------------------------------------------------------------- flying
+// The Fly button sends the ship down the canyon along its racing line, looping back to the
+// start at the end. Untouched, the camera chases it (easing in from wherever it was); once you
+// drag, the camera keeps your angle and is carried along with the ship. Pause to stop and let
+// the picture refine.
+const flight = { on: false, started: false, s: 0, t: 0 };
+const flyBtn = document.getElementById('fly');
+const timerEl = document.querySelector('#timer .t'), speedEl = document.querySelector('#speed .v');
+const camOff = new THREE.Vector3(), lookDir = new THREE.Vector3(), prevShip = new THREE.Vector3();
+const goalC = new THREE.Vector3(), goalL = new THREE.Vector3();
+function chaseFrom() {   // start easing the chase camera from wherever the camera is now
+  const { camera, ship } = world;
+  camOff.copy(camera.position).sub(ship.position);
+  camera.getWorldDirection(lookDir);
+}
+function setFlying(on) {
+  if (!world || !controls || busy || on === flight.on) return;
+  flight.on = on;
+  if (on) {
+    if (!flight.started) { flight.started = true; flight.s = world.fly.s0; flight.t = 0; }
+    chaseFrom();
+    if (speedEl) speedEl.textContent = Math.round(world.fly.V * 3.6);
+  } else {
+    coastUntil = performance.now() + 4000;
+  }
+  markShadows(true, true);   // the wide map: without the ship while it flies, with it once stopped
+  if (flyBtn) { flyBtn.setAttribute('aria-pressed', String(on)); flyBtn.firstChild.textContent = on ? 'Pause' : 'Fly'; }
+  lastT = 0;
+  renderWorld(); kick();
+}
+function stepFlight(dt) {
+  const { fly, ship, camera } = world;
+  flight.t += dt; flight.s += fly.V * dt;
+  let cut = false;
+  if (flight.s > fly.s1) { flight.s = fly.s0; flight.t = 0; cut = true; }   // back to the start
+  prevShip.copy(ship.position);
+  world.flyAt(flight.s, flight.t, smooth(0, 1.2, flight.t));
+  const d = tmpA.copy(ship.position).sub(prevShip);
+  if (world.touched) {   // your angle, carried along
+    for (const v of [camera.position, controls.target, controls.cursor, world.lastTarget, world.lastCam]) v.add(d);
+  } else {
+    const roll = fly.chase(flight.s, goalC, goalL);
+    const e = cut ? 1 : 1 - Math.exp(-dt * 2.5);
+    goalL.sub(goalC).normalize();
+    camOff.lerp(goalC.sub(ship.position), e);
+    lookDir.lerp(goalL, e).normalize();
+    camera.position.copy(ship.position).add(camOff);
+    controls.target.copy(camera.position).addScaledVector(lookDir, camOff.length());
+    controls.cursor.copy(controls.target);
+    world.lastTarget.copy(controls.target); world.lastCam.copy(camera.position);
+    world.roll += (roll - world.roll) * e;
+  }
+  markShadows(false, true);   // the tight map, for the ship's own shadow
+  if (timerEl) {
+    const t = flight.t, m = Math.floor(t / 60);
+    timerEl.textContent = `${String(m).padStart(2, '0')}:${(t - m * 60).toFixed(3).padStart(6, '0')}`;
+  }
+}
+flyBtn?.addEventListener('click', () => setFlying(!flight.on));
 
 function attachControls() {
   const { camera, pivot } = world;
@@ -2338,6 +2572,11 @@ function attachControls() {
 
 function resetView() {
   if (!world || !controls || busy) return;
+  if (flight.on) {   // back to chasing the ship
+    world.touched = false; chaseFrom();
+    if (resetBtn) resetBtn.hidden = true;
+    kick(); return;
+  }
   controls.reset();
   world.roll = world.roll0; world.touched = false;
   world.camera.rotateZ(world.roll);
@@ -2379,6 +2618,9 @@ const nextPaint = () => new Promise((r) => requestAnimationFrame(() => requestAn
 
 async function generate(seed) {
   if (busy) return;
+  const wasFlying = flight.on || Q.get('fly') === '1' && !world;
+  if (flight.on) setFlying(false);
+  flight.started = false;
   busy = true; currentSeed = seed; window.__ready = false; window.__settled = false;
   overlayMsg.textContent = 'Generating canyon · seed ' + fmtSeed(seed);
   overlay.classList.add('on');
@@ -2403,6 +2645,7 @@ async function generate(seed) {
   }
   overlay.classList.remove('on');
   busy = false;
+  if (wasFlying) setFlying(true);
   for (let i = 0; i < 6; i++) await nextPaint();
   window.__info = { ...world.info, seed: fmtSeed(seed), ms: Math.round(performance.now() - t0) };
   window.__ready = true;
@@ -2432,6 +2675,7 @@ addEventListener('keydown', (e) => {
   if (e.key === 'n' || e.key === 'N') newCanyon();
   if (e.key === 'r' || e.key === 'R') resetView();
   if (e.key === 'p' || e.key === 'P') setMode(!panMode);
+  if (e.key === 'f' || e.key === 'F' || (e.key === ' ' && e.target === document.body)) { e.preventDefault(); setFlying(!flight.on); }
 });
 // stop Safari turning a pinch on the canvas into a page zoom
 for (const ev of ['gesturestart', 'gesturechange']) document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
@@ -2440,11 +2684,13 @@ let resizeTimer;
 addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (!busy) layout(); }, 150); });
 
 // read-only state for automated checks (tools/render.cjs and tests)
+window.__canyonWorld = () => world;
 window.__canyonDebug = () => world && controls && {
   cam: world.camera.position.toArray().map((v) => +v.toFixed(2)),
   target: controls.target.toArray().map((v) => +v.toFixed(2)),
   inside: world.isFree(world.camera.position), targetInside: world.isFree(controls.target),
   dpr: DPR, renders, refining: acc.k, settled: window.__settled, looping: rafId !== 0, panMode,
+  flying: flight.on, flyS: +flight.s.toFixed(1), ship: world.ship.position.toArray().map((v) => +v.toFixed(2)),
 };
 
 // for test scripts: put the camera somewhere (offsets from the ship, in metres) and redraw
@@ -2452,6 +2698,16 @@ window.__canyonFeature = (kind, k) => {
   const v = world && world.featureView(kind, k); if (!v) return null;
   const sp = world.ship.position;
   return window.__canyonView(v[0].map((x, i) => x - sp.getComponent(i)), v[1].map((x, i) => x - sp.getComponent(i))) && v[2];
+};
+// fly for `seconds` in fixed steps of 1/60 s (so a slow test machine sees the same flight), then
+// keep flying or pause
+window.__canyonFly = (seconds, keep) => {
+  if (!world || !controls) return false;
+  setFlying(true);
+  for (let i = 0, n = Math.round(seconds * 60); i < n; i++) { stepFlight(1 / 60); stepCamera(1); }
+  renderWorld();
+  if (!keep) setFlying(false);
+  return { s: flight.s, t: flight.t };
 };
 window.__canyonView = (pos, target) => {
   if (!world || !controls) return false;

@@ -7,8 +7,9 @@ model files.
 
 ![Example frame](preview.jpg)
 
-It's a frozen moment you can look around in, not a playable game yet: the HUD numbers
-(time, gates, speed) are placeholders.
+It opens as a frozen moment you can look around in, and the **Fly** button sends the ship
+down the canyon. It isn't a playable game yet: you don't steer, and the gate count is a
+placeholder.
 
 ## Run it
 
@@ -18,6 +19,26 @@ build step). On GitHub Pages it lives at `/canyon/` next to the main app.
 - **New canyon** button (or the **N** key) generates a fresh canyon from a random seed.
 - The seed is kept in the URL as `#seed-5eed142`, so a canyon can be shared or revisited.
 - `?seed=0x5EED142` also works.
+
+### Flying
+
+**Fly** (or the **F** key, or Space) sends the ship down the canyon at 180 km/h along a racing
+line. The line swings wide before each bend and cuts in toward the apex, climbs through the
+two gates, and stays a few metres over the floor. The ship banks into the turns. After
+about 800 m it starts again from the opening shot. **Pause** stops it where it is, and the
+picture then refines like any still view.
+
+- Untouched, the camera chases the ship, easing in from wherever it was.
+- Drag while it flies and the camera keeps your angle, carried along with the ship.
+  **Reset view** goes back to the chase.
+- The timer counts up and the speed readout shows the real speed.
+- The ship's dust trail stays where it was thrown up while the ship flies on. The floating
+  dust moves along with the ship.
+- The ship's shadow comes from the sharp shadow map, redrawn every frame while flying.
+- Frame smoothing follows the ship's own motion, so the ship stays sharp.
+
+Add `?fly=1` to start flying as soon as the canyon is ready, or `?speed=` to set the speed
+in m/s.
 
 ### Camera (photo mode)
 
@@ -137,6 +158,8 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `heat` | `0` turns off the heat shimmer behind the engines | on |
 | `nearshadow` | half-size of the sharp shadow map around the camera, metres (0 = off) | 40 |
 | `taa` | `0` turns off smoothing while the camera moves | on |
+| `fly` | `1` starts flying as soon as the canyon is ready | off |
+| `speed` | flying speed, m/s | 50 |
 | `dof` | lens size for depth of field when still, metres (0 = off) | 0.05 |
 | `flare` | lens flare strength (0 = off) | 0.15 |
 | `vignette`, `grain`, `grade` | corner darkening / film grain / colour grade strength | 0.32, 0.035, 1 |

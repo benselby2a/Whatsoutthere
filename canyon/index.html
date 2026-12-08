@@ -68,7 +68,7 @@
     font: 500 13px "Inter", system-ui, sans-serif; color: #eafcff; background: rgba(10,16,20,.5);
     transition: opacity .6s; }
   #hint.gone { opacity: 0; }
-  #newseed kbd { font: 500 12px "JetBrains Mono", monospace; opacity: .7; margin-left: 8px;
+  #newseed kbd, #fly kbd { font: 500 12px "JetBrains Mono", monospace; opacity: .7; margin-left: 8px;
     border: 1px solid rgba(255,255,255,.35); border-radius: 4px; padding: 1px 5px; }
   #loading { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none;
     background: radial-gradient(ellipse at 50% 60%, rgba(60,26,12,.82), rgba(14,7,4,.94));
@@ -97,7 +97,7 @@
     #actions { bottom: 22px; }
     #actions button { padding: 0 16px; }
     #mode button { padding: 0 14px; }
-    #newseed kbd { display: none; }
+    #newseed kbd, #fly kbd { display: none; }
     #boost i { width: 14px; }
     #hint { bottom: 80px; }
   }
@@ -166,11 +166,12 @@
     <button type="button" data-mode="pan" aria-pressed="false">Pan</button>
   </div>
   <button id="resetview" type="button" hidden>Reset<span class="long"> view</span></button>
+  <button id="fly" type="button" aria-pressed="false">Fly<kbd>F</kbd></button>
   <button id="newseed" type="button">New canyon<kbd>N</kbd></button>
 </div>
 
 <div id="loading" class="on"><div id="loadmsg">Generating canyon</div></div>
 
-<script type="module" src="./scene.js?v=12"></script>
+<script type="module" src="./scene.js?v=13"></script>
 </body>
 </html>
