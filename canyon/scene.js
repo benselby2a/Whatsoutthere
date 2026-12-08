@@ -914,6 +914,15 @@ const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
 const hint = document.getElementById('hint');
 const resetBtn = document.getElementById('resetview');
 
+function aimBlur() {
+  // the speed blur radiates from the track's vanishing point and fades out when looking away from it
+  const { camera, blur, vanish } = world;
+  const facing = camera.getWorldDirection(tmpB).dot(tmpA.copy(vanish).sub(camera.position).normalize());
+  const vp = tmpA.copy(vanish).project(camera);
+  blur.uniforms.center.value.set(vp.x * 0.5 + 0.5, vp.y * 0.5 + 0.5);
+  blur.uniforms.strength.value = BLUR * smooth(0.6, 0.95, facing);
+}
+
 // The resolution stays the same throughout: changing it mid-drag means rebuilding every
 // screen-sized buffer, which is a visible hitch on phones.
 function renderWorld() {
