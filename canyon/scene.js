@@ -10,7 +10,8 @@
 //         camroll, lookahead, looky, dpr, stats (shows frame times while the camera moves),
 //         noise=live (old per-pixel noise, for comparing speed), accum (frames averaged when
 //         still, 0 = off), penumbra (sun radius in degrees, for soft shadows), bake=0, ao, bounce,
-//         haze (dust low in the canyon), shafts (light-shaft strength), clouds=0, cloudb.
+//         haze (dust low in the canyon), shafts (light-shaft strength), clouds=0, cloudb,
+//         far=0, dof, flare, vignette, grain, grade, tone (agx | aces | neutral).
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
@@ -202,7 +203,9 @@ function patchCommon(m, sh) {
       varying vec2 vSurf;
       #ifndef USE_INSTANCING
         attribute vec2 aSurf;   // (in the wash, in a soft rock bed)
+        attribute vec2 aDrip;   // x: 1 just under a drip edge (rim, ledge), 0 from 80 m below; y: distance along the canyon
       #endif
+      varying vec2 vDrip;
       #ifdef USE_BAKE
         attribute vec2 aBake;   // x: sky visibility, y: bounce light (per vertex, or per instance)
         varying vec2 vBake;
@@ -215,9 +218,9 @@ function patchCommon(m, sh) {
         #endif
       #endif
       #ifdef USE_INSTANCING
-        vSurf = vec2(0.0);
+        vSurf = vec2(0.0); vDrip = vec2(0.0);
       #else
-        vSurf = aSurf;
+        vSurf = aSurf; vDrip = aDrip;
       #endif
       vec4 wp_ = vec4(transformed, 1.0);
       #ifdef USE_INSTANCING
@@ -230,6 +233,7 @@ function patchCommon(m, sh) {
       varying vec3 vWPos;
       varying vec3 vWNorm;
       varying vec2 vSurf;
+      varying vec2 vDrip;
       #ifdef USE_BAKE
         varying vec2 vBake;
         uniform vec3 uBounce;
@@ -269,7 +273,7 @@ function makeRockMaterial() {
         float camDist = length(vViewPosition);
         diffuseColor.rgb = rockColor(vWPos, nW, vSurf);
         // close-up detail: cracks (walls: joints and bedding; the wash: dried-mud polygons) and grain
-        float gCrack = 0.0;
+        float gCrack = 0.0, gCrackBump = 0.0, gVarnish = 0.0;
         {
           float flatG = smoothstep(0.6, 0.8, nW.y);
           vec2 tw = normalize(vec2(-nW.z, nW.x) + 1e-5);
@@ -281,10 +285,26 @@ function makeRockMaterial() {
             float wid = mix(0.045, 0.06, vSurf.x * flatG);
             float strength = mix(0.85 * smoothstep(0.38, 0.52, NZ_R(vWPos * 0.15)), mix(0.15, 1.0, vSurf.x), flatG);
             gCrack = (1.0 - smoothstep(wid, wid + max(cw * 1.2, 0.01), e)) * strength * near;
+            // the groove for the bump: wider and smooth, so its slope spans several pixels (a slope
+            // that jumps within a pixel or two turns into blocky 2x2 patterns); none once cracks are tiny
+            gCrackBump = (1.0 - smoothstep(0.0, wid * 2.5 + cw * 4.0, e)) * strength * near * (1.0 - smoothstep(0.015, 0.05, cw));
           }
           diffuseColor.rgb *= 1.0 - 0.55 * gCrack;
+          // desert-varnish drip streaks: dark stripes hanging from drip edges, each running a
+          // different length down the face; slightly glossy where the varnish is thick
+          if (vDrip.x > 0.0) {
+            float u = vDrip.y;
+            float col = NZ_V(vec3(u * 0.35, vWPos.y * 0.004, 3.7)) * 0.65 + NZ_V(vec3(u * 1.3, vWPos.y * 0.01, 8.1)) * 0.35;
+            float len = mix(6.0, 70.0, NZ_V(vec3(u * 0.12, 1.3, vWPos.y * 0.002)));
+            float below = (1.0 - vDrip.x) * 80.0;
+            float str = smoothstep(0.42, 0.58, col) * exp(-below / len) * (1.0 - smoothstep(0.35, 0.7, abs(nW.y)));
+            gVarnish = str;
+            diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.30, 0.25, 0.24), str * 0.85);
+          }
           diffuseColor.rgb *= 1.0 + 0.22 * (NZ_V(vWPos * 6.0) - 0.5) * (1.0 - smoothstep(0.012, 0.04, pxW));
         }`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor *= 1.0 - 0.4 * gVarnish;`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
         {
           // fade the surface detail out by distance, and where a pixel covers more rock than the
@@ -298,7 +318,7 @@ function makeRockMaterial() {
             float grit = NZS_R(Pw*0.35) + GRIT_FINE(Pw*1.47 + 5.3);
             float hb = grit*0.7*(1.0-0.7*fl) + NZS_B(Pw*vec3(0.1,0.8,0.1))*1.1*(1.0-fl)
                      + fl * 0.16 * sin(dot(Pw.xz, vec2(0.83,0.55))*2.4 + NZ_A(Pw*0.07)*7.0) * (1.0 - vSurf.x)
-                     - 0.22 * gCrack
+                     - 0.22 * gCrackBump
                      + 0.05 * NZ_V(Pw * 6.0) * (1.0 - smoothstep(0.012, 0.04, px));
             vec3 sp = -vViewPosition;
             vec3 dpdx = dFdx(sp), dpdy = dFdy(sp);
@@ -342,8 +362,10 @@ try {
 renderer.setPixelRatio(DPR);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = num('exp', 0.62);
+// AgX: a filmic curve with softer highlights and truer colour than ACES (?tone=aces for the old look)
+const TONE = Q.get('tone') || 'agx';
+renderer.toneMapping = TONE === 'aces' ? THREE.ACESFilmicToneMapping : TONE === 'neutral' ? THREE.NeutralToneMapping : THREE.AgXToneMapping;
+renderer.toneMappingExposure = num('exp', TONE === 'aces' ? 0.62 : 0.7);
 renderer.shadowMap.autoUpdate = false;   // the world is static: draw shadows once per canyon, not every frame
 const pmrem = new THREE.PMREMGenerator(renderer);
 
@@ -353,6 +375,7 @@ const pmrem = new THREE.PMREMGenerator(renderer);
 // the first SHAFT_LEN metres of every view ray are checked against the sun's shadow map, so the
 // dust glows where sunlight crosses it and stays dark in shadow (under the arch, beside walls).
 const SHAFT_STEPS = 8, SHAFT_LEN = 700;
+const FLARE = num('flare', 0.15);
 class AtmospherePass extends Pass {
   constructor(camera, sun, sunDir) {
     super();
@@ -366,8 +389,10 @@ class AtmospherePass extends Pass {
         uCamPos: { value: new THREE.Vector3() }, uSunDir: { value: sunDir.clone() },
         uSunCol: { value: sun.color.clone().multiplyScalar(sun.intensity) },
         uDust: { value: lin(Q.get('fog') ?? '#c9a98d') }, uFar: { value: lin('#b4bfca') },
-        uDens: { value: num('fogd', 0.0011) }, uHaze: { value: num('haze', 0.0016) }, uHazeH: { value: 30 },
+        uDens: { value: num('fogd', 0.0005) }, uHaze: { value: num('haze', 0.0016) }, uHazeH: { value: 30 },
         uScatter: { value: num('shafts', 0.09) }, uFrame: { value: 0 }, uHasShadow: { value: 0 },
+        uSunUV: { value: new THREE.Vector2() }, uFlare: { value: 0 }, uAspect: { value: 1 },
+        uNoise: { value: NOISE_TEX }, uCloudCover: CLOUD.cover, uCloudOff: CLOUD.off, uSunW: CLOUD.sun,
       },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
       fragmentShader: /* glsl */`
@@ -375,8 +400,10 @@ class AtmospherePass extends Pass {
         uniform sampler2D tDiffuse, tDepth, tShadow;
         uniform mat4 uProjInv, uCamWorld, uShadowMat;
         uniform vec3 uCamPos, uSunDir, uSunCol, uDust, uFar;
-        uniform float uDens, uHaze, uHazeH, uScatter, uFrame, uHasShadow;
+        uniform float uDens, uHaze, uHazeH, uScatter, uFrame, uHasShadow, uFlare, uAspect;
+        uniform vec2 uSunUV;
         varying vec2 vUv;
+        ${CLOUD_GLSL}
         float ign(vec2 p){ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
         float litAt(vec3 p){
           vec4 sc = uShadowMat * vec4(p, 1.0);
@@ -384,15 +411,44 @@ class AtmospherePass extends Pass {
           if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
           return step(c.z - 0.0015, unpackRGBAToDepth(texture2D(tShadow, c.xy)));
         }
+        // lens flare: faint coloured reflections of the sun inside the lens, strung along the line
+        // from the sun through the middle of the frame. Only while the camera itself is in sunlight
+        // (checked in the shadow map at the lens) and the sun isn't behind cloud.
+        vec3 flare(){
+          float vis = 0.0;
+          for (int i = 0; i < 5; i++) {
+            vec2 o = 0.6 * vec2(float(i % 3) - 1.0, float(i / 3) - 0.5);
+            vis += litAt(uCamPos + uSunDir * 2.0 + vec3(o.x, 0.0, o.y));
+          }
+          vis = vis / 5.0 * (1.0 - 0.9 * cloudAt(uCamPos.xz + uSunDir.xz * ((CLOUD_H - uCamPos.y) / max(uSunDir.y, 0.05))));
+          if (vis <= 0.0) return vec3(0.0);
+          vec2 asp = vec2(uAspect, 1.0), v = (vec2(0.5) - uSunUV);
+          vec3 acc = vec3(0.0);
+          // (position along the line, radius, colour)
+          const vec3 G0 = vec3(0.55, 0.035, 0.0), G1 = vec3(1.25, 0.06, 0.0), G2 = vec3(1.55, 0.022, 0.0), G3 = vec3(2.1, 0.11, 0.0), G4 = vec3(-0.35, 0.05, 0.0);
+          vec3 g[5]; g[0] = G0; g[1] = G1; g[2] = G2; g[3] = G3; g[4] = G4;
+          vec3 c[5]; c[0] = vec3(1.0, 0.7, 0.35); c[1] = vec3(0.45, 1.0, 0.6); c[2] = vec3(1.0, 0.5, 0.8); c[3] = vec3(0.4, 0.6, 1.0); c[4] = vec3(1.0, 0.85, 0.6);
+          for (int i = 0; i < 5; i++) {
+            vec2 p = uSunUV + v * g[i].x;
+            float d = length((vUv - p) * asp) / g[i].y;
+            float disc = smoothstep(1.0, 0.75, d) * (0.35 + 0.65 * smoothstep(0.55, 1.0, d));   // brighter rim
+            acc += c[i] * disc;
+          }
+          // a wide soft halo ring around the middle of the frame
+          float rr = length((vUv - uSunUV - v * 2.0) * asp);
+          acc += vec3(0.9, 0.75, 1.0) * 0.25 * smoothstep(0.06, 0.0, abs(rr - 0.42));
+          return acc * vis * uFlare;
+        }
         void main(){
           vec4 col = texture2D(tDiffuse, vUv);
           float z = texture2D(tDepth, vUv).x;
-          if (z >= 1.0) { gl_FragColor = col; return; }           // sky and clouds
+          vec3 fl = uFlare > 0.0 ? flare() : vec3(0.0);
+          if (z >= 1.0) { gl_FragColor = vec4(col.rgb + fl, col.a); return; }   // sky and clouds
           vec4 v = uProjInv * vec4(vUv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0); v /= v.w;
           vec3 wp = (uCamWorld * v).xyz, rd = wp - uCamPos;
           float d = length(rd); rd /= d;
           // transmittance: overall haze (as the old fog), times dust that thins with height
-          float b = uDens * d, T = exp(-b * b);
+          float T = exp(-uDens * d);
           float yc = max(uCamPos.y, -2.0), yp = max(wp.y, -2.0), dy = yp - yc;
           float ec = exp(-yc / uHazeH), ep = exp(-yp / uHazeH);
           T *= exp(-uHaze * d * (abs(dy) > 0.01 ? uHazeH * (ec - ep) / dy : ec));
@@ -407,11 +463,12 @@ class AtmospherePass extends Pass {
           float mu = max(dot(rd, uSunDir), 0.0);
           vec3 air = mix(uDust, uFar, smoothstep(150.0, 1500.0, d)) * mix(0.75, 1.0, lit)
                    + uSunCol * uScatter * (0.35 + 1.4 * pow(mu, 6.0)) * lit;
-          gl_FragColor = vec4(mix(air, col.rgb, T), col.a);
+          gl_FragColor = vec4(mix(air, col.rgb, T) + fl, col.a);
         }`,
       depthTest: false, depthWrite: false,
     });
     this.fsQuad = new FullScreenQuad(this.material);
+    this._sp = new THREE.Vector3(); this._d = new THREE.Vector3();
   }
   render(renderer, writeBuffer, readBuffer) {
     const u = this.material.uniforms, cam = this.camera, sh = this.sun.shadow;
@@ -420,6 +477,13 @@ class AtmospherePass extends Pass {
     u.uCamPos.value.setFromMatrixPosition(cam.matrixWorld);
     u.tShadow.value = sh.map ? sh.map.texture : null; u.uHasShadow.value = sh.map ? 1 : 0;
     u.uShadowMat.value.copy(sh.matrix);
+    // flare strength: the sun's place on screen, fading out as it leaves the frame
+    const sp = this._sp.copy(u.uSunDir.value).multiplyScalar(1000).add(u.uCamPos.value).project(cam);
+    const facing = cam.getWorldDirection(this._d).dot(u.uSunDir.value);
+    const edge = Math.max(Math.abs(sp.x), Math.abs(sp.y));
+    u.uFlare.value = facing > 0 ? FLARE * smooth(1.25, 0.8, edge) : 0;
+    u.uSunUV.value.set(sp.x * 0.5 + 0.5, sp.y * 0.5 + 0.5);
+    u.uAspect.value = readBuffer.width / readBuffer.height;
     renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
     this.fsQuad.render(renderer);
   }
@@ -582,6 +646,9 @@ function buildWorld(SEED) {
   const V = sideProfile(sideParams(0, 1)).length * 2 + 1;
   const pos = new Float32Array(S * V * 3);
   const surf = new Float32Array(S * V * 2);   // per vertex: (in the wash 0..1, in a soft bed 0..1), for the shader
+  const drip = new Float32Array(S * V * 2);   // per vertex: closeness below the nearest drip edge (rim, ledge), distance along
+  const DRIP_SRC = [...LEDGES, RIM];
+  const dripAt = (h) => { for (const d of DRIP_SRC) if (d >= h - 0.2) return Math.max(0, 1 - (d - h) / 80); return 0; };
   const regJ = new Int8Array(V);              // region of each template column: 0 floor, 1 talus, 2 wall, 3 plateau
   const pw = new THREE.Vector3();
   for (let i = 0; i < S; i++) {
@@ -597,6 +664,7 @@ function buildWorld(SEED) {
       if (e.region === 2) {
         x += jointRecess(s, side, e.h) + bedRecess(s, e.h);
         surf[vi * 2 + 1] = bedSoft;
+        drip[vi * 2] = dripAt(e.h); drip[vi * 2 + 1] = s * side;
       }
       if (i === 0) regJ[vi] = e.region;
       if (side === inner) { const c = 0.7 * Rad; if (x > c) x = c + (x - c) * 0.15; }
@@ -634,6 +702,7 @@ function buildWorld(SEED) {
   canyonGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   canyonGeo.setIndex(new THREE.BufferAttribute(idx, 1));
   canyonGeo.setAttribute('aSurf', new THREE.BufferAttribute(surf, 2));
+  canyonGeo.setAttribute('aDrip', new THREE.BufferAttribute(drip, 2));
   canyonGeo.computeVertexNormals();
 
   function groundAt(s, xLat) {   // approximate floor/talus height at a lateral offset
@@ -666,6 +735,35 @@ function buildWorld(SEED) {
   const canyon = new THREE.Mesh(canyonGeo, rockMat);
   canyon.castShadow = canyon.receiveShadow = true;
   scene.add(canyon);
+  // close off the two ends of the canyon with a rock face (its own cross-section, filled in),
+  // so looking down the canyon toward an end never shows the sky through the gap
+  {
+    const cp = [], ci = [];
+    for (const [i, dir] of [[0, 1], [S - 1, -1]]) {
+      const { P, T } = frames[i], base = cp.length / 3;
+      cp.push(P.x, P.y + RIM - 1, P.z);                         // fan centre, just under the rim
+      for (let j = 0; j < V; j++) { const o = (i * V + j) * 3; cp.push(pos[o], pos[o + 1], pos[o + 2]); }
+      for (let j = 0; j < V - 1; j++) {
+        const A = base, B = base + 1 + j, Cc = base + 2 + j;
+        // wind each triangle to face into the canyon
+        const ax = cp[B * 3] - cp[A * 3], ay = cp[B * 3 + 1] - cp[A * 3 + 1], az = cp[B * 3 + 2] - cp[A * 3 + 2];
+        const bx = cp[Cc * 3] - cp[A * 3], by = cp[Cc * 3 + 1] - cp[A * 3 + 1], bz = cp[Cc * 3 + 2] - cp[A * 3 + 2];
+        const nx = ay * bz - az * by, nz = ax * by - ay * bx;
+        if ((nx * T.x + nz * T.z) * dir >= 0) ci.push(A, B, Cc); else ci.push(A, Cc, B);
+      }
+    }
+    const cg = new THREE.BufferGeometry();
+    const nv = cp.length / 3;
+    cg.setAttribute('position', new THREE.Float32BufferAttribute(cp, 3));
+    cg.setIndex(ci);
+    cg.computeVertexNormals();
+    cg.setAttribute('aSurf', new THREE.BufferAttribute(new Float32Array(nv * 2), 2));
+    cg.setAttribute('aDrip', new THREE.BufferAttribute(new Float32Array(nv * 2), 2));
+    cg.setAttribute('aBake', new THREE.BufferAttribute(new Float32Array(nv * 2).fill(0.45), 2));
+    const caps = new THREE.Mesh(cg, rockMat);
+    caps.castShadow = caps.receiveShadow = true;
+    scene.add(caps);
+  }
 
   // ---------------------------------------------- sun + sky
   const elev = THREE.MathUtils.degToRad(num('elev', 46));
@@ -1219,6 +1317,94 @@ function buildWorld(SEED) {
     })));
   }
 
+  // ---------------------------------------------- the land beyond the rim: plateau, mesas and buttes
+  // One big height grid around the shot, with a hole cut where the canyon and its rim plateau are.
+  // Grid lines bunch up near the middle (where detail can be seen) and spread out toward the
+  // horizon. Mesas are flat-topped noise thresholds, stepped in two tiers; buttes are smaller and
+  // taller. Built with the seed's noise only, so the rest of the canyon is unchanged by it.
+  let farVerts = 0;
+  if (Q.get('far') !== '0') {
+    const N = 257, E = 9000, C = frameAt(sShip).P;
+    const gx = new Float32Array(N);
+    for (let i = 0; i < N; i++) { const u = (i / (N - 1)) * 2 - 1; gx[i] = E * Math.sign(u) * Math.pow(Math.abs(u), 1.5); }
+    const fp = new Float32Array(N * N * 3), fvoid = new Uint8Array(N * N);
+    // where the canyon mesh's rim and plateau edge actually are, per station and side (the
+    // inside of a bend is squeezed, so this can't be worked out from the profile alone)
+    let jL = -1, jR = -1;
+    for (let j = 0; j < V; j++) if (regJ[j] === 3) { if (j < V / 2) jL = j; else if (jR < 0) jR = j; }
+    const latOf = (i, j) => { const o = (i * V + j) * 3, { P, R } = frames[i]; return (pos[o] - P.x) * R.x + (pos[o + 2] - P.z) * R.z; };
+    const rimL = new Float32Array(S), rimR = new Float32Array(S), endL = new Float32Array(S), endR = new Float32Array(S);
+    for (let i = 0; i < S; i++) { rimL[i] = -latOf(i, jL); rimR[i] = latOf(i, jR); endL[i] = -latOf(i, 0); endR[i] = latOf(i, V - 1); }
+    const pathXZ = pts.map((q) => [q.x, q.z]), segLen = L / (pathXZ.length - 1);
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const X = C.x + gx[i], Z = C.z + gx[j], v = j * N + i;
+      let d2 = Infinity, sBest = 0;
+      for (let k = 0; k < pathXZ.length - 1; k++) {   // nearest point on the canyon's centre line
+        const [ax, az] = pathXZ[k], [bx, bz] = pathXZ[k + 1], ex = bx - ax, ez = bz - az;
+        const t = Math.min(1, Math.max(0, ((X - ax) * ex + (Z - az) * ez) / (ex * ex + ez * ez)));
+        const qx = ax + ex * t - X, qz = az + ez * t - Z, dd = qx * qx + qz * qz;
+        if (dd < d2) { d2 = dd; sBest = (k + t) * segLen; }
+      }
+      const fi = Math.min(S - 1, Math.max(0, Math.round(sBest / STEP))), { P, T, R } = frames[fi];
+      const lat = (X - P.x) * R.x + (Z - P.z) * R.z, along = (X - P.x) * T.x + (Z - P.z) * T.z;
+      const beyond = (fi === 0 && along < -1) || (fi === S - 1 && along > 1);   // past an end of the canyon
+      const side = lat < 0 ? 0 : 1, a = Math.abs(lat);
+      const rim = side ? rimR[fi] : rimL[fi], pend = side ? endR[fi] : endL[fi];
+      // (the last stretch at each end stays covered, so a grid cell can't leave a gap past the end)
+      if (!beyond && a < rim + 4 && sBest > 80 && sBest < L - 80) fvoid[v] = 1;
+      // distance out from the canyon's plateau edge (beyond an end: from the end itself)
+      const e = beyond ? Math.sqrt(d2) - 10 : a - pend;
+      // under the canyon's plateau: just below its surface (hidden); then out to the open land
+      const under = RIM + 0.8 + 7 * fbm3(X * 0.006, 7, Z * 0.006, 4) - 4 + 3.5 * smooth(-40, 0, e);
+      let h = RIM - 2 + 8 * fbm3(X * 0.0015, 21, Z * 0.0015, 3);
+      const far = smooth(250, 900, e);
+      if (far > 0) {
+        const m = fbm3(X * 0.00042, 31, Z * 0.00042, 4) + 0.06 * fbm3(X * 0.004, 33, Z * 0.004, 2);
+        const tall = 0.75 + 0.5 * (0.5 + fbm3(X * 0.0002, 35, Z * 0.0002, 2));
+        h += far * tall * (110 * smooth(0.08, 0.1, m) + 70 * smooth(0.21, 0.23, m));          // mesas, two tiers
+        const b = fbm3(X * 0.0019, 41, Z * 0.0019, 3);
+        h += far * tall * 150 * smooth(0.28, 0.3, b) * smooth(-0.05, 0.05, -m);               // buttes, out on the flats
+      }
+      h = e < 0 ? under : under + (h - under) * smooth(0, 200, e);
+      fp[v * 3] = X; fp[v * 3 + 1] = h; fp[v * 3 + 2] = Z;
+    }
+    const fidx = [];
+    for (let j = 0; j < N - 1; j++) for (let i = 0; i < N - 1; i++) {
+      const a = j * N + i, b = a + 1, c = a + N, dd = c + 1;
+      if (fvoid[a] || fvoid[b] || fvoid[c] || fvoid[dd]) continue;   // over the canyon itself
+      fidx.push(a, c, b, b, c, dd);
+    }
+    const fg = new THREE.BufferGeometry();
+    fg.setAttribute('position', new THREE.BufferAttribute(fp, 3));
+    fg.setIndex(fidx);
+    fg.computeVertexNormals();
+    // colours: sand and scrub on the flats, red and orange beds on the cliffs, pale cap rock on top
+    const fn = fg.attributes.normal.array, fc = new Float32Array(N * N * 3), tc = new THREE.Color();
+    const lin = (hex) => new THREE.Color().setStyle(hex, THREE.SRGBColorSpace);
+    const SAND = lin('#c99a72'), SCRUB = lin('#9c8a66'), CAP = lin('#d9c3a0');
+    const BANDS = ['#9a4a2c', '#b5603a', '#8c3f27', '#c27a48', '#d6aa7c'].map(lin);
+    for (let v = 0; v < N * N; v++) {
+      const X = fp[v * 3], Y = fp[v * 3 + 1], Z = fp[v * 3 + 2], ny = fn[v * 3 + 1];
+      const steep = 1 - smooth(0.55, 0.85, ny);
+      const rise = Y - RIM;
+      tc.copy(SAND).lerp(SCRUB, smooth(0.0, 0.3, fbm3(X * 0.004, 51, Z * 0.004, 2)) * 0.6);
+      if (rise > 40) tc.lerp(CAP, smooth(40, 70, rise) * (1 - steep));
+      const bi = Math.min(BANDS.length - 1, Math.max(0, Math.floor((rise + 6 * fbm3(X * 0.01, 53, Z * 0.01, 1)) / 34)));
+      tc.lerp(BANDS[bi], steep);
+      tc.multiplyScalar(0.88 + 0.24 * (0.5 + fbm3(X * 0.02, 55, Z * 0.02, 2)));
+      fc[v * 3] = tc.r; fc[v * 3 + 1] = tc.g; fc[v * 3 + 2] = tc.b;
+    }
+    fg.setAttribute('color', new THREE.BufferAttribute(fc, 3));
+    fg.setAttribute('aSurf', new THREE.BufferAttribute(new Float32Array(N * N * 2), 2));
+    const fm = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0 });
+    fm.userData.bounce = { value: new THREE.Color(0, 0, 0) };
+    fm.onBeforeCompile = (sh) => patchCommon(fm, sh);
+    const farMesh = new THREE.Mesh(fg, fm);
+    farMesh.receiveShadow = true;
+    scene.add(farMesh);
+    farVerts = N * N;
+  }
+
   // ---------------------------------------------- chase camera (fov is set per screen shape in layout())
   const camera = new THREE.PerspectiveCamera(62, 1, 0.3, 40000);
   {
@@ -1298,9 +1484,35 @@ function buildWorld(SEED) {
   });
   composer.addPass(blur);
   composer.addPass(new OutputPass());
+  // lens and film, on the finished (display) colours: a gentle grade (cool shadows, warm
+  // highlights, a little more contrast), darker corners as with a real lens, and fine grain.
+  // The grain is fixed per pixel, so refining the still picture doesn't average it away.
+  const lens = new ShaderPass({
+    uniforms: { tDiffuse: { value: null }, uVig: { value: num('vignette', 0.32) }, uGrain: { value: num('grain', 0.035) }, uGrade: { value: num('grade', 1) }, uAspect: { value: 1 } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `uniform sampler2D tDiffuse; uniform float uVig, uGrain, uGrade, uAspect; varying vec2 vUv;
+      float h12(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+      void main(){
+        vec3 c = texture2D(tDiffuse, vUv).rgb;
+        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        // grade
+        vec3 g = c + uGrade * ((1.0 - l) * (1.0 - l) * vec3(-0.018, 0.0, 0.024) + l * l * vec3(0.022, 0.008, -0.02));
+        g = mix(vec3(l), g, 1.0 + ${TONE === 'aces' ? 0.04 : 0.16} * uGrade);      // a touch more saturation (AgX is muted)
+        g = mix(g, g * g * (3.0 - 2.0 * g), ${TONE === 'aces' ? 0.12 : 0.25} * uGrade);                      // soft S-curve
+        // vignette (natural lens falloff toward the corners)
+        vec2 d = (vUv - 0.5) * vec2(uAspect, 1.0);
+        float r2 = dot(d, d) / dot(vec2(uAspect, 1.0) * 0.5, vec2(uAspect, 1.0) * 0.5);
+        g *= 1.0 - uVig * smoothstep(0.15, 1.0, r2);
+        // film grain, strongest in the mid-tones
+        float n = h12(gl_FragCoord.xy) + h12(gl_FragCoord.xy + 71.3) - 1.0;
+        g += uGrain * n * (0.3 + 0.7 * 4.0 * l * (1.0 - l));
+        gl_FragColor = vec4(clamp(g, 0.0, 1.0), 1.0);
+      }`,
+  });
+  composer.addPass(lens);
 
   const sunU = new THREE.Vector3().crossVectors(sunDir, UP).normalize(), sunV = new THREE.Vector3().crossVectors(sunU, sunDir);
-  return { seed: SEED, scene, camera, composer, atmos, bloom, blur, vanish, sun, sunBase: sun.position.clone(), sunU, sunV, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V, bakeMs, plants: plantCount } };
+  return { seed: SEED, scene, camera, ship, composer, atmos, lens, bloom, blur, vanish, sun, sunBase: sun.position.clone(), sunU, sunV, envRT, pivot, roll0, roll: roll0, touched: false, isFree, info: { sShip, turnSign, verts: S * V, farVerts, bakeMs, plants: plantCount } };
 }
 
 // ================================================================ layout, render, camera controls, regenerate
@@ -1342,6 +1554,9 @@ function renderWorld() {
 // Moving the camera drops back to single frames straight away.
 const ACC_N = Math.max(0, Math.round(num('accum', 32)));
 const PENUMBRA = THREE.MathUtils.degToRad(num('penumbra', 0.5));   // sun disc radius for soft shadows
+// depth of field: each refining frame also looks through a different point of a lens this many
+// metres across, aimed so the ship (or, with it off screen, the orbit pivot) stays sharp
+const APERTURE = Math.max(0, num('dof', 0.05));
 const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
 const quadVS = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
 const acc = {
@@ -1357,10 +1572,18 @@ const acc = {
     fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main(){ gl_FragColor = texture2D(t, vUv); }',
     depthTest: false, depthWrite: false,
   }),
-  k: -1, jittered: false, sunMoved: false,
+  k: -1, jittered: false, sunMoved: false, lensFrom: new THREE.Vector3(),
 };
 acc.quad = new FullScreenQuad(acc.blend);
 
+function focusDistance(camera) {
+  // the ship if it's on screen, otherwise the orbit pivot; measured along the view direction
+  const p = tmpA.copy(world.ship.position).applyMatrix4(camera.matrixWorldInverse);
+  let d = -p.z;
+  const sp = tmpB.copy(world.ship.position).project(camera);
+  if (!(d > 0.5 && Math.abs(sp.x) < 1 && Math.abs(sp.y) < 1)) d = -tmpA.copy(controls.target).applyMatrix4(camera.matrixWorldInverse).z;
+  return Math.max(2, d);
+}
 function accRestore() {   // undo the sub-pixel shift and the moved sun
   if (!world) return;
   if (acc.jittered) { world.camera.updateProjectionMatrix(); acc.jittered = false; }
@@ -1377,8 +1600,20 @@ function accFrame() {
     const e = camera.projectionMatrix.elements;
     e[8] += (2 * (halton(k, 2) - 0.5)) / acc.a.width;
     e[9] += (2 * (halton(k, 3) - 0.5)) / acc.a.height;
-    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
   }
+  let lensMoved = false;
+  if (APERTURE > 0 && k > 0) {
+    // a point on the lens (golden-angle spiral fills the disc evenly), and a shear that keeps the
+    // focus plane where it was: everything nearer or farther blurs, more the further from it
+    const f = focusDistance(camera), a = k * 2.399963, r = 0.5 * APERTURE * Math.sqrt((k + 0.5) / ACC_N);
+    const dx = Math.cos(a) * r, dy = Math.sin(a) * r, me = camera.matrixWorld.elements, e = camera.projectionMatrix.elements;
+    acc.lensFrom.copy(camera.position);
+    camera.position.x += me[0] * dx + me[4] * dy; camera.position.y += me[1] * dx + me[5] * dy; camera.position.z += me[2] * dx + me[6] * dy;
+    camera.updateMatrixWorld();
+    e[8] -= e[0] * dx / f; e[9] -= e[5] * dy / f;
+    lensMoved = true;
+  }
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
   acc.jittered = true;
   // the last frame goes back to the sun's centre, so the shadow map is right for the next move
   if (PENUMBRA > 0 && k > 0 && !last) {
@@ -1392,6 +1627,7 @@ function accFrame() {
   world.atmos.material.uniforms.uFrame.value = k;   // light-shaft samples move each frame, so averaging smooths them
   composer.renderToScreen = false;
   composer.render();
+  if (lensMoved) { camera.position.copy(acc.lensFrom); camera.updateMatrixWorld(); }
   const dst = k % 2 ? acc.b : acc.a, prev = k % 2 ? acc.a : acc.b;
   const u = acc.blend.uniforms;
   u.tNew.value = composer.readBuffer.texture; u.tAcc.value = prev.texture; u.w.value = 1 / (k + 1);
@@ -1434,6 +1670,7 @@ function layout() {
   camera.updateProjectionMatrix();
   composer.setSize(W, H);
   world.blur.uniforms.aspect.value = W / H;
+  world.lens.uniforms.uAspect.value = W / H;
   const db = renderer.getDrawingBufferSize(new THREE.Vector2());
   acc.a.setSize(db.x, db.y); acc.b.setSize(db.x, db.y);
   renderWorld();
@@ -1508,8 +1745,8 @@ function attachControls() {
   const { camera, pivot } = world;
   controls = new OrbitControls(camera, renderer.domElement);
   controls.target.copy(pivot);
-  controls.cursor.copy(pivot);          // panning stays within maxTargetRadius of the opening pivot
-  controls.maxTargetRadius = 45;
+  controls.cursor.copy(pivot);          // panning stays within maxTargetRadius of the opening pivot:
+  controls.maxTargetRadius = 150;       // far enough to rise over the rim and see the land beyond
   controls.enableDamping = true;
   controls.dampingFactor = DAMP;
   controls.rotateSpeed = 0.7;
@@ -1517,7 +1754,7 @@ function attachControls() {
   controls.panSpeed = 1;
   controls.minDistance = 3;
   controls.maxDistance = 70;
-  controls.maxPolarAngle = Math.PI * 0.53;
+  controls.maxPolarAngle = Math.PI * 0.72;   // look up to about 40° above level (up at the rim, or into the sun)
   applyMode();
   controls.update();
   controls.saveState();
@@ -1642,6 +1879,19 @@ window.__canyonDebug = () => world && controls && {
   target: controls.target.toArray().map((v) => +v.toFixed(2)),
   inside: world.isFree(world.camera.position), targetInside: world.isFree(controls.target),
   dpr: DPR, renders, refining: acc.k, settled: window.__settled, looping: rafId !== 0, panMode,
+};
+
+// for test scripts: put the camera somewhere (offsets from the ship, in metres) and redraw
+window.__canyonView = (pos, target) => {
+  if (!world || !controls) return false;
+  const sp = world.ship.position;
+  world.camera.position.set(sp.x + pos[0], sp.y + pos[1], sp.z + pos[2]);
+  controls.target.set(sp.x + target[0], sp.y + target[1], sp.z + target[2]);
+  controls.cursor.copy(controls.target);
+  world.touched = true; world.roll = 0;
+  world.lastTarget.copy(controls.target); world.lastCam.copy(world.camera.position);
+  controls.update(); renderWorld(); kick();
+  return true;
 };
 
 generate(seedFromLocation());
