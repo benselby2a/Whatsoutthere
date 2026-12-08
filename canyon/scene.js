@@ -11,7 +11,7 @@
 //         noise=live (old per-pixel noise, for comparing speed), accum (frames averaged when
 //         still, 0 = off), penumbra (sun radius in degrees, for soft shadows), bake=0, ao, bounce,
 //         haze (dust low in the canyon), shafts (light-shaft strength), clouds=0, cloudb,
-//         far=0, dof, flare, vignette, grain, grade, tone (agx | aces | neutral).
+//         far=0, dof, flare, vignette, grain, grade, tone (agx | aces | neutral), stones.
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
@@ -187,6 +187,29 @@ float crackEdge(vec2 x){
   }
   return sqrt(f2) - sqrt(f1);
 }
+// a layer of stones lying on the ground (x in cell units): (height 0..1, colour pick, contact ring)
+vec3 stoneLayer(vec2 x, float dens){
+  vec2 n = floor(x), f = fract(x); float best = 8.0; vec2 bid = n, br = vec2(0.0);
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 g = vec2(float(i), float(j)), r = g + 0.15 + 0.7 * hash22(n + g) - f; float d = dot(r, r);
+    if (d < best) { best = d; bid = n + g; br = r; }
+  }
+  vec2 h = hash22(bid + 17.31), h2 = hash22(bid + 5.77);
+  // each stone: a rotated, squashed oval with a lumpy outline, so no two look alike
+  float a = h2.x * 6.2832, ca = cos(a), sa = sin(a);
+  vec2 q = vec2(ca * br.x - sa * br.y, sa * br.x + ca * br.y) * vec2(1.0, mix(1.2, 2.0, h2.y));
+  float d = length(q) * (1.0 + 0.14 * sin(3.0 * atan(q.y, q.x) + h.x * 9.0) + 0.08 * sin(5.0 * atan(q.y, q.x) + h2.y * 7.0));
+  float rad = mix(0.16, 0.36, h.x * h.x), on = step(h.y, dens);
+  float hgt = on * smoothstep(rad, rad * 0.2, d);
+  float ring = on * smoothstep(rad * 1.3, rad * 1.0, d) * smoothstep(rad * 0.6, rad * 0.95, d);
+  return vec3(hgt, fract(h.x * 7.13 + h.y * 3.7), ring);
+}
+vec3 stoneColor(float k){
+  vec3 c = mix(vec3(0.44, 0.37, 0.35), vec3(0.64, 0.38, 0.26), smoothstep(0.2, 0.45, k));   // grey shale, red
+  c = mix(c, vec3(0.70, 0.60, 0.49), smoothstep(0.6, 0.8, k));                             // pale sandstone
+  c = mix(c, vec3(0.24, 0.20, 0.19), smoothstep(0.86, 0.95, k));                           // dark, varnished
+  return c;
+}
 `;
 // baked light: ?bake=0 turns it off; ?ao and ?bounce scale the sky shadowing and bounce light.
 // Bounce is single-bounce maths scaled up (3.5x) to stand in for the many bounces between walls.
@@ -273,7 +296,7 @@ function makeRockMaterial() {
         float camDist = length(vViewPosition);
         diffuseColor.rgb = rockColor(vWPos, nW, vSurf);
         // close-up detail: cracks (walls: joints and bedding; the wash: dried-mud polygons) and grain
-        float gCrack = 0.0, gCrackBump = 0.0, gVarnish = 0.0;
+        float gCrack = 0.0, gCrackBump = 0.0, gVarnish = 0.0, gStoneH = 0.0;
         {
           float flatG = smoothstep(0.6, 0.8, nW.y);
           vec2 tw = normalize(vec2(-nW.z, nW.x) + 1e-5);
@@ -302,7 +325,34 @@ function makeRockMaterial() {
             diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.30, 0.25, 0.24), str * 0.85);
           }
           diffuseColor.rgb *= 1.0 + 0.22 * (NZ_V(vWPos * 6.0) - 0.5) * (1.0 - smoothstep(0.012, 0.04, pxW));
-        }`)
+        }
+        #ifndef USE_INSTANCING
+        // gravel and small stones on flat ground, in two sizes: in patches, and along the bed and
+        // edges of the wash (its deep middle stays mud). Each stone gets its own colour, a raised
+        // shape for the bump, and a darker contact edge. Fades out once a stone is under ~3 pixels.
+        {
+          float flatS = smoothstep(0.72, 0.9, nW.y) * (1.0 - smoothstep(40.0, 70.0, camDist));
+          float fC = 1.0 - smoothstep(0.02, 0.06, pxW), fF = 1.0 - smoothstep(0.006, 0.018, pxW);
+          if (flatS * fC > 0.0) {
+            float patchN = NZ_R(vWPos * 0.05 + 3.1);
+            float dens = smoothstep(0.42, 0.62, patchN) * 0.75 + 0.85 * vSurf.x * (1.0 - smoothstep(0.55, 0.85, vSurf.x));
+            dens = clamp(dens, 0.0, 0.85);
+            vec3 sc = stoneLayer(vWPos.xz / 0.55, dens);
+            vec3 sf = stoneLayer(vWPos.xz / 0.16 + 31.7, min(1.0, dens * 0.9 + 0.12));
+            float wC = flatS * fC, wF = flatS * fF;
+            // bare sand between the stones: blotchy colour (wind-sorted grains, damp patches)
+            float mott = NZ_V(vWPos * vec3(1.3, 0.0, 1.3) + 9.1) * 0.6 + NZ_V(vWPos * vec3(4.1, 0.0, 4.1) + 2.3) * 0.4;
+            diffuseColor.rgb *= 1.0 + 0.2 * (mott - 0.5) * wC;
+            diffuseColor.rgb *= 1.0 - 0.25 * (sc.z * wC + sf.z * wF * 0.6);                       // contact shadow
+            diffuseColor.rgb = mix(diffuseColor.rgb, toLin(stoneColor(sf.y)) * (0.8 + 0.35 * sf.x), smoothstep(0.02, 0.3, sf.x) * wF * 0.7);
+            diffuseColor.rgb = mix(diffuseColor.rgb, toLin(stoneColor(sc.y)) * (0.78 + 0.4 * sc.x), smoothstep(0.02, 0.3, sc.x) * wC * 0.9);
+            gStoneH = 0.1 * sc.x * wC + 0.03 * sf.x * wF;
+            // fine wind ripples (about 25 cm apart) on the sand, broken up by noise, not on stones
+            float rip = sin(dot(vWPos.xz, vec2(0.55, 0.83)) * 25.0 + NZ_A(vWPos * 0.4) * 9.0);
+            gStoneH += 0.008 * rip * (1.0 - smoothstep(0.0, 0.2, sc.x + sf.x)) * (1.0 - vSurf.x) * flatS * (1.0 - smoothstep(0.01, 0.03, pxW));
+          }
+        }
+        #endif`)
       .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
         roughnessFactor *= 1.0 - 0.4 * gVarnish;`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
@@ -318,7 +368,7 @@ function makeRockMaterial() {
             float grit = NZS_R(Pw*0.35) + GRIT_FINE(Pw*1.47 + 5.3);
             float hb = grit*0.7*(1.0-0.7*fl) + NZS_B(Pw*vec3(0.1,0.8,0.1))*1.1*(1.0-fl)
                      + fl * 0.16 * sin(dot(Pw.xz, vec2(0.83,0.55))*2.4 + NZ_A(Pw*0.07)*7.0) * (1.0 - vSurf.x)
-                     - 0.22 * gCrackBump
+                     - 0.22 * gCrackBump + gStoneH
                      + 0.05 * NZ_V(Pw * 6.0) * (1.0 - smoothstep(0.012, 0.04, px));
             vec3 sp = -vViewPosition;
             vec3 dpdx = dFdx(sp), dpdy = dFdy(sp);
@@ -914,6 +964,42 @@ function buildWorld(SEED) {
       dummy.updateMatrix(); im.setMatrixAt(n, dummy.matrix);
       place.push([s, lat, dummy.position.y, size, false]);
     }
+    scene.add(im);
+    scatter.push([im, place, false]);
+  }
+  { // small stones around the ship: thousands of low-poly chips and cobbles lying on the floor and
+    // the foot of the rubble slopes, densest near the camera. Their own random stream, so adding
+    // them leaves everything else in the canyon where it was.
+    const r2 = mulberry32(SEED ^ 0x51A7E5);
+    let g = new THREE.IcosahedronGeometry(1, 0);
+    g.deleteAttribute('normal'); g.deleteAttribute('uv'); g = mergeVertices(g);
+    const gp = g.attributes.position, gv = new THREE.Vector3();
+    for (let i = 0; i < gp.count; i++) {
+      gv.fromBufferAttribute(gp, i).multiplyScalar(0.8 + 0.4 * r2());
+      gv.y = Math.max(gv.y, -0.35) * (gv.y > 0 ? 0.75 : 1);
+      gp.setXYZ(i, gv.x, gv.y, gv.z);
+    }
+    g = g.toNonIndexed(); g.computeVertexNormals();   // faceted, like broken rock
+    const NS = Math.round(num('stones', 8000));
+    const im = new THREE.InstancedMesh(g, rockMat, Math.max(1, NS));
+    im.receiveShadow = true;
+    const place = [];
+    let n = 0;
+    for (let k = 0; k < NS; k++) {
+      const s = sShip - 30 + Math.pow(r2(), 1.8) * 330;
+      const side = r2() < 0.5 ? -1 : 1, p = sideParams(s, side);
+      let lat = side * r2() * (p.w + p.talusW * 0.5);
+      if (r2() < 0.35) lat = washC(s, wl(s), wr(s)) + (r2() - 0.5) * washW(s);
+      const size = 0.04 + Math.pow(r2(), 3) * 0.22;
+      const { P, R } = frameAt(s);
+      dummy.position.copy(P).addScaledVector(R, lat);
+      dummy.position.y = groundAt(s, lat) + size * 0.1;
+      dummy.rotation.set(r2() * 0.8, r2() * 6.28, r2() * 0.8);
+      dummy.scale.set(size * (0.8 + r2() * 0.5), size * (0.5 + r2() * 0.4), size * (0.8 + r2() * 0.5));
+      dummy.updateMatrix(); im.setMatrixAt(n++, dummy.matrix);
+      place.push([s, lat, dummy.position.y, size, false]);
+    }
+    im.count = n;
     scene.add(im);
     scatter.push([im, place, false]);
   }

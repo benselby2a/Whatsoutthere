@@ -55,7 +55,10 @@ screen drops straight back to single frames.
    into blocks 6–20 m wide with cracks between them, then noise for bulges and fluting.
 3. **Floor**: a winding dry wash (a flood channel about a metre deep) with pale dried
    mud, gravel and rounded river stones in it, and sand drifts piled against the bigger
-   boulders with a tail downwind.
+   boulders with a tail downwind. Close up, the ground gets about 8,000 small 3D rock chips
+   around the ship, plus gravel and stones in two sizes drawn by the shader (patchy, and
+   thickest along the wash), each stone with its own colour, shape and contact shadow, fine
+   wind ripples and blotchy colour on the bare sand.
 4. **Rock shading**: one shader with colour bands by height, so rock layers line up across
    both walls; soft beds darker and shalier; dark, slightly glossy desert-varnish streaks
    hanging down from the rim and each ledge, each running a different length; sand on flats.
@@ -115,6 +118,7 @@ Optional query parameters, e.g. `index.html?elev=30&az=35&exp=0.7`:
 | `clouds` | `0` for a clear sky | on |
 | `cloudb` | cloud brightness | 2.6 |
 | `far` | `0` hides the land beyond the rim | on |
+| `stones` | number of small 3D rock chips around the ship | 8000 |
 | `dof` | lens size for depth of field when still, metres (0 = off) | 0.05 |
 | `flare` | lens flare strength (0 = off) | 0.15 |
 | `vignette`, `grain`, `grade` | corner darkening / film grain / colour grade strength | 0.32, 0.035, 1 |
